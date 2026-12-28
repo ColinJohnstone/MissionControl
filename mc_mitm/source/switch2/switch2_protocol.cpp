@@ -40,6 +40,14 @@ namespace ams::switch2::protocol {
         }
     }
 
+    const Uuid128 &GetNativeReportUuid(uint16_t pid) {
+        switch (pid) {
+            case ProductIdJoyCon2Left:  return NativeReportUuidL;
+            case ProductIdJoyCon2Right: return NativeReportUuidR;
+            default:                    return NativeReportUuidPro;
+        }
+    }
+
     bool UuidEquals(const uint8_t *uuid, size_t size, const Uuid128 &reference) {
         if (size != sizeof(reference.b)) {
             return false;
@@ -126,12 +134,16 @@ namespace ams::switch2::protocol {
         return { static_cast<int32_t>(x * factor), static_cast<int32_t>(y * factor) };
     }
 
-    int BatteryLevelFromMillivolts(uint16_t mv) {
-        if (mv >= 3950) return 4;
-        if (mv >= 3750) return 3;
-        if (mv >= 3600) return 2;
-        if (mv >= 3400) return 1;
-        return 0;
+    bool ParsePowerInfo(const uint8_t *report, size_t size, PowerInfo *out) {
+        if (size < 2) {
+            return false;
+        }
+        const int level = (report[1] >> 2) & 0xf;   /* 0..9 */
+        if (level > 9) {
+            return false;
+        }
+        *out = { (report[1] & 0x01) != 0, (report[1] & 0x02) != 0, (level * 4 + 4) / 9 };
+        return true;
     }
 
     size_t BuildCommand(uint8_t *out, uint8_t command, uint8_t subcommand, const void *data, size_t size) {

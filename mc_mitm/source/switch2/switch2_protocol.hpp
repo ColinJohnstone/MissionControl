@@ -42,7 +42,12 @@ namespace ams::switch2::protocol {
     constexpr Uuid128 ExtResponseUuidR    = {{ 0x64,0x0c,0xa5,0x8e,0x0e,0x88,0x41,0x0c,0xa7,0xf3,0x42,0x6f,0xaf,0x2b,0x69,0x0b }};
     constexpr Uuid128 ExtResponseUuidPro  = {{ 0x50,0x6d,0x9f,0x7d,0x42,0x78,0x4e,0x95,0xa5,0x49,0x32,0x6b,0xa7,0x76,0x57,0xe0 }};
 
+    constexpr Uuid128 NativeReportUuidL   = {{ 0xcc,0x1b,0xbb,0xb5,0x73,0x54,0x4d,0x32,0xa7,0x16,0xa8,0x1c,0xb2,0x41,0xa3,0x2a }};
+    constexpr Uuid128 NativeReportUuidR   = {{ 0xd5,0xa9,0xe0,0x1e,0x2f,0xfc,0x4c,0xca,0xb2,0x0c,0x8b,0x67,0x14,0x2b,0xf4,0x42 }};
+    constexpr Uuid128 NativeReportUuidPro = {{ 0x74,0x92,0x86,0x6c,0xec,0x3e,0x46,0x19,0x82,0x58,0x32,0x75,0x5f,0xfc,0xc0,0xf8 }};
+
     const Uuid128 &GetExtResponseUuid(uint16_t pid);
+    const Uuid128 &GetNativeReportUuid(uint16_t pid);
 
     /* Compares a UUID from the system against one of the above, accepting either byte order. */
     bool UuidEquals(const uint8_t *uuid, size_t size, const Uuid128 &reference);
@@ -84,7 +89,11 @@ namespace ams::switch2::protocol {
     bool ParseInputReport05(const uint8_t *data, size_t size, InputReport *out);
     bool ParseStickCalibration(const uint8_t data[9], StickCalibration *out);
     Stick NormalizeStick(RawStick raw, const StickCalibration &calibration);
-    int  BatteryLevelFromMillivolts(uint16_t mv);   /* 0..4 */
+
+    struct PowerInfo { bool powered, charging; int level; };   /* level is 0..4, as used by the console */
+
+    /* The controller's own report format carries its battery level. The voltage in report 0x05 doesn't map to a level in any obvious way. */
+    bool ParsePowerInfo(const uint8_t *native_report, size_t size, PowerInfo *out);
 
     /* Commands. All builders return the number of bytes written. */
     constexpr size_t MaxCommandSize = 0x20;

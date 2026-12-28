@@ -106,6 +106,7 @@ static int g_btm_sessions = 0; ::Result btmInitialize(void) { ++g_btm_sessions; 
         if (ad == 0x13000) f = "010048454a373130303131323132343700007e056920010601232323a0a0a0e6e6e6323232ffffffffffffffffffffffffffffffffffffffffffffffffffffff"; if (ad == 0x13080) f = "01add99a555665a0000aa0000ae2200ee2200e9aadd99aadd90aa5500aa5502ff6622ff6620affffb367832e665e3a065fffffffffffffffffffffffffffffff"; if (ad == 0x130c0) f = "01add99a555665a0000aa0000ae2200ee2200e9aadd99aadd90aa5500aa5502ff6622ff6620affff2c0884d165632a2662ffffffffffffffffffffffffffffff";
         auto v = Hex(f); a.insert(a.end(), v.begin(), v.end()); } else a.insert(a.end(), 4, 0);
     BtdrvBleEventInfo i{}; i.client_notify.conn_id = 7; i.client_notify.op_type = BtdrvGattOperationType_Notification; i.client_notify.char_uuid = U(g.padded ? switch2::protocol::GetExtResponseUuid(g.pid) : switch2::protocol::ResponseUuid); i.client_notify.size = a.size(); std::memcpy(i.client_notify.data, a.data(), a.size()); Push(BtdrvBleEventType_ClientNotify, i, 30); return 0; }
+::Result btdrvReadGattCharacteristic(u32, bool, const BtdrvGattId *, const BtdrvGattId *c, u8) { CHECK(Same(c->uuid, U(switch2::protocol::GetNativeReportUuid(g.pid)))); BtdrvBleEventInfo i{}; i.client_notify.conn_id = 7; i.client_notify.op_type = BtdrvGattOperationType_CharacteristicRead; i.client_notify.char_uuid = c->uuid; i.client_notify.size = 63; i.client_notify.data[1] = 0x10; if (!g.silent_responses) Push(BtdrvBleEventType_ClientNotify, i, 30); return 0; }
 ::Result hiddbgInitialize(void) { return 0; } void hiddbgExit(void) { }
 ::Result hiddbgAttachHdlsWorkBuffer(HiddbgHdlsSessionId *, void *b, size_t n) { CHECK(((size_t)b & 0xfff) == 0 && n == 0x1000); return 0; }
 ::Result hiddbgAttachHdlsVirtualDevice(HiddbgHdlsHandle *h, const HiddbgHdlsDeviceInfo *i) { CHECK(!g.attached); g.attached = true; g.device = *i; h->handle = 9; return 0; }
@@ -135,7 +136,7 @@ static int Run(int n) {
     const bool works = n <= 6 || n == 9 || n >= 11;
     CHECK(g.attached == works); if (n != 8) CHECK((g.forwarded != 0) == (g.managed || n == 14 || n == 18)); CHECK(g_btm_aborts == 0); if (n == 18) CHECK(g.forwarded == 2); if (n == 11) CHECK(g.client == 4 && g.registrations == 1 && !g.managed);
     if (works) {
-        CHECK(g.states > 100); CHECK((g.state.buttons & (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home)) == (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home));
+        CHECK(g.states > 100); CHECK(g.state.battery_level == (g.silent_responses ? 4 : 2)); CHECK((g.state.buttons & (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home)) == (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home));
         if (n == 19) CHECK(g.expect_states > 0); CHECK(!(g.state.buttons & ~(u64)(HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home)));
         CHECK((g.pid == 0x2066) == (g.state.analog_stick_l.x == 0)); CHECK((g.pid == 0x2067) == (g.state.analog_stick_r.x == 0)); if (g.pid != 0x2066) CHECK(g.state.analog_stick_l.x > 32000); if (g.pid != 0x2067) CHECK(g.state.analog_stick_r.x < -32000);
         CHECK(g.device.deviceType == (g.pid == 0x2067 ? HidDeviceType_JoyLeft2 : g.pid == 0x2066 ? HidDeviceType_JoyRight1 : HidDeviceType_FullKey3)); if (n == 0) CHECK((g.device.singleColorBody & 0xffffff) == 0x232323);

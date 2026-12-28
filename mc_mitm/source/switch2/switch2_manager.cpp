@@ -508,6 +508,31 @@ namespace ams::switch2 {
                     this->OnInput(data, size);
                 }
 
+                void RequestPowerInfo(s64 now) {
+                    if (m_step != Step::Running || now < m_next_power_read) {
+                        return;
+                    }
+                    m_next_power_read = now + (m_power_known ? 60'000 : 10'000);
+                    const BtdrvGattId service = MakeGattId(ServiceUuid), characteristic = MakeGattId(GetNativeReportUuid(m_pid));
+                    const Result rc = btdrvReadGattCharacteristic(m_conn_id, true, &service, &characteristic, 0);
+                    if (R_FAILED(rc)) {
+                        log::Write("[%zu] battery level request failed: 0x%x", m_index, rc.GetValue());
+                    }
+                }
+
+                void OnCharacteristicRead(u32 result, const u8 *data, size_t size) {
+                    PowerInfo power;
+                    if (result != 0 || !ParsePowerInfo(data, size, &power)) {
+                        log::Write("[%zu] battery level not available: 0x%x, %zu bytes", m_index, result, size);
+                        return;
+                    }
+                    if (!m_power_known || power.level != m_power.level || power.charging != m_power.charging) {
+                        log::Write("[%zu] battery level=%d charging=%d (raw 0x%02x)", m_index, power.level, power.charging, data[1]);
+                    }
+                    m_power = power;
+                    m_power_known = true;
+                }
+
                 void LogStatistics(s64 now) {
                     if (m_step != Step::Running || now < m_next_statistics) {
                         return;
@@ -598,6 +623,10 @@ namespace ams::switch2 {
                 u32 m_logged_presses = 0;
                 u32 m_statistics_count = 0;
                 s64 m_next_statistics = 0;
+                /* Full until we know better, rather than a false low battery warning. */
+                PowerInfo m_power = { false, false, 4 };
+                bool m_power_known = false;
+                s64 m_next_power_read = 0;
 
                 bool IsSubscribeStep() const {
                     return m_step == Step::SubscribeResponse || m_step == Step::SubscribeExtResponse || m_step == Step::SubscribeInput;
@@ -781,7 +810,8 @@ namespace ams::switch2 {
                         const Stick stick = NormalizeStick(report.right, m_right_calibration);
                         state.analog_stick_r = { stick.x, stick.y };
                     }
-                    state.battery_level = BatteryLevelFromMillivolts(report.battery_mv);
+                    state.battery_level = m_power.level;
+                    state.flags = (m_power.powered ? BIT(0) : 0) | (m_power.charging ? BIT(1) : 0);
 
                     const Result rc = hiddbgSetHdlsState(m_handle, &state);
                     if (rc.GetValue() != m_last_state_result.GetValue()) {
@@ -841,6 +871,7 @@ namespace ams::switch2 {
                     for (auto &controller : g_controllers) {
                         controller.Tick(now);
                         controller.LogStatistics(now);
+                        controller.RequestPowerInfo(now);
                     }
 
                     if (g_connect_failed.exchange(false)) {
@@ -1184,6 +1215,9 @@ namespace ams::switch2 {
                             if (event.characteristic == Characteristic::Response) {
                                 controller->OnResponse(event.data, event.size);
                             }
+                            break;
+                        case BtdrvGattOperationType_CharacteristicRead:
+                            controller->OnCharacteristicRead(event.result, event.data, event.size);
                             break;
                         case BtdrvGattOperationType_DescriptorWrite:
                             controller->OnDescriptorWritten(event.result);

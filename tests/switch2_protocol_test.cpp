@@ -69,6 +69,14 @@ int main(int argc, char **argv) {
     s = NormalizeStick({ cal.center.x, static_cast<uint16_t>(cal.center.y + cal.max.y) }, cal); CHECK(s.x == 0 && s.y >= 32766);
     s = NormalizeStick({ 0xfff, 0xfff }, cal);                      CHECK(s.x > 20000 && s.y > 20000 && s.x <= 32767 && s.y <= 32767);
 
+    /* Battery levels recorded from real controllers: Pro Controller 2 at 7/9, Joy-Con 2 at 4/9. */
+    PowerInfo power;
+    auto native = Hex("001c000000b3c78432888338"); CHECK(ParsePowerInfo(native.data(), native.size(), &power) && power.level == 3 && !power.charging && !power.powered);
+    native[1] = 0x10; CHECK(ParsePowerInfo(native.data(), native.size(), &power) && power.level == 2);
+    native[1] = 0x27; CHECK(ParsePowerInfo(native.data(), native.size(), &power) && power.level == 4 && power.charging && power.powered);
+    native[1] = 0x00; CHECK(ParsePowerInfo(native.data(), native.size(), &power) && power.level == 0);
+    CHECK(!ParsePowerInfo(native.data(), 1, &power));
+
     /* UUIDs in either byte order. */
     uint8_t rev[16]; for (int i = 0; i < 16; ++i) rev[i] = CommandUuid.b[15 - i];
     CHECK(UuidEquals(rev, 16, CommandUuid) && UuidEquals(CommandUuid.b, 16, CommandUuid) && !UuidEquals(rev, 16, ServiceUuid) && !UuidEquals(rev, 2, CommandUuid));

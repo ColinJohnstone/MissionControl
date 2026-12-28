@@ -85,14 +85,18 @@ int main(int argc, char **argv) {
     {
         struct { uint16_t lp, l, hp, h; const char *bytes; } recorded[] = { { 355, 0, 496, 0, "6301001f00" }, { 355, 6, 481, 2, "6319109e00" }, { 355, 11, 451, 2, "632d309c00" }, { 355, 25, 487, 2, "6365709e00" }, { 355, 44, 451, 9, "63b1305c02" }, { 361, 25, 457, 2, "6965909c00" }, { 364, 21, 451, 11, "6c5530dc02" }, { 370, 0, 472, 0, "7201801d00" }, { 373, 0, 457, 0, "7501901c00" }, { 373, 63, 451, 12, "75fd301c03" }, { 379, 154, 463, 26, "7b69f29c06" }, { 382, 48, 478, 2, "7ec1e09d00" }, { 384, 98, 481, 2, "8089119e00" }, { 385, 0, 490, 0, "8101a01e00" }, { 385, 86, 481, 2, "8159119e00" }, { 385, 54, 481, 2, "81d9109e00" }, { 386, 18, 481, 2, "8249109e00" }, { 387, 8, 481, 2, "8321109e00" }, { 388, 7, 481, 2, "841d109e00" }, { 388, 19, 481, 2, "844d109e00" }, { 388, 39, 481, 2, "849d109e00" }, { 391, 0, 496, 0, "8701001f00" }, { 394, 0, 481, 0, "8a01101e00" }, { 397, 254, 451, 38, "8df9339c09" }, { 406, 119, 451, 19, "96dd31dc04" } };
         for (const auto &r : recorded) {
-            const auto scale = [](uint32_t v) { return uint16_t((v * 0xffff + 452) / 453); };
+            const auto scale = [](uint32_t v) { return uint16_t((v * 0xffff + 1022) / 1023); };
             uint8_t out[VibrationReportSize]; const auto want = Hex(r.bytes);
-            BuildVibrationReport(out, ProductIdProController2, 0, { scale(r.l), scale(r.h), r.lp, r.hp }, {});
+            const Vibration v = { scale(r.l), scale(r.h), r.lp, r.hp };
+            BuildVibrationReport(out, ProductIdProController2, 0, { { v, v, v }, { {}, v, v } }, 1, 1023); CHECK(out[1] == 0x50 && out[0x11] == 0x50 && out[7] == 0 && out[0x17] == 0);
             CHECK(std::memcmp(out + 2, want.data(), 5) == 0);
         }
         uint8_t out[VibrationReportSize], idle[] = { 0x5a, 0x81, 0x01, 0x10, 0x1e, 0x00 };
-        BuildVibrationReport(out, ProductIdJoyCon2Right, 0x3a, { 0xffff, 0xffff }, {}); CHECK(std::memcmp(out + 1, idle, 6) == 0 && out[0x12] == 0);
-        BuildVibrationReport(out, ProductIdJoyCon2Left, 0, { 0xffff, 0xffff }, {}); CHECK((out[3] >> 2 | (out[4] & 15) << 6) == 453 && (out[5] >> 6 | out[6] << 2) == 453);
+        const Vibration full = { 0xffff, 0xffff }, tap = { 0x5555, 0 };
+        BuildVibrationReport(out, ProductIdJoyCon2Right, 0x3a, { { full }, {} }, 1, 1023); CHECK(std::memcmp(out + 1, idle, 6) == 0 && out[0x12] == 0);
+        const auto low = [](const uint8_t *d) { return d[1] >> 2 | (d[2] & 15) << 6; }; const auto high = [](const uint8_t *d) { return d[3] >> 6 | d[4] << 2; };
+        BuildVibrationReport(out, ProductIdJoyCon2Left, 0, { { full, tap, {} }, {} }, 3, 1023); CHECK(out[1] == 0x70 && low(out + 2) == 808 && high(out + 2) == 380 && low(out + 7) == 341 && high(out + 7) == 2 && low(out + 12) == 0 && high(out + 12) == 0 && out[17] == 0);
+        BuildVibrationReport(out, ProductIdProController2, 0, { { full, full, full }, { full, full, full } }, 3, 4000); CHECK(low(out + 2) == 808 && high(out + 0x12) == 380 && out[0x21] == 0);
     }
     CHECK(MakePitch(160.0f, 0) == 385 && MakePitch(320.0f, 0) == 481 && MakePitch(1e9f, 0) == MakePitch(1250.0f, 0) && MakePitch(1.0f, 0) == 193);
     { const float nan = __builtin_nanf(""); const Vibration v = MakeVibration(nan, nan, 7.0f, 0.0f), w = MakeVibration(-1.0f, 160.0f, 0.5f, 640.0f); CHECK(v.low == 0 && v.high == 0xffff && v.low_pitch == 385 && v.high_pitch == 481 && w.low == 0 && w.high == 0x7fff && w.high_pitch == 577); }

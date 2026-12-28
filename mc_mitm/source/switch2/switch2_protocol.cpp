@@ -223,25 +223,34 @@ namespace ams::switch2::protocol {
         return pid == ProductIdJoyCon2Left ? VibrationUuidL : pid == ProductIdJoyCon2Right ? VibrationUuidR : VibrationUuidPro;
     }
 
-    Vibration MakeVibration(float low, float high) {
-        /* Written so that anything that isn't a sensible number ends up as silence. */
+    uint16_t MakePitch(float hz, uint16_t fallback) {
+        /* 96 steps per octave, starting from 10 Hz. Written so that anything that isn't a sensible number ends up as the default. */
+        if (!(hz > 0.0f)) {
+            return fallback;
+        }
+        const float clamped = hz < 40.0f ? 40.0f : hz > 1250.0f ? 1250.0f : hz;
+        return static_cast<uint16_t>(96.0f * std::log2(clamped / 10.0f) + 1.5f);
+    }
+
+    Vibration MakeVibration(float low, float low_hz, float high, float high_hz) {
         const auto convert = [](float value) -> uint16_t { return value > 0.0f ? static_cast<uint16_t>((value < 1.0f ? value : 1.0f) * 65535.0f) : 0; };
-        return { convert(low), convert(high) };
+        return { convert(low), convert(high), MakePitch(low_hz, VibrationLowDefault), MakePitch(high_hz, VibrationHighDefault) };
     }
 
     void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right) {
-        /* The motors can be driven harder than is good for them. */
-        constexpr uint32_t MaxAmplitude = 29000;
-        constexpr uint16_t HighFrequency = 0x187, LowFrequency = 0x112;
+        /* Out of 1023. The motors can be driven harder than is good for them. */
+        constexpr uint32_t MaxAmplitude = 453;
 
-        const auto encode = [&](uint8_t *dst, Vibration vibration) {
-            const uint32_t high = vibration.high * MaxAmplitude / 0xffff, low = vibration.low * MaxAmplitude / 0xffff;
+        /* Pitch and amplitude of the low band, then the same for the high band, 10 bits each. */
+        const auto encode = [&](uint8_t *dst, const Vibration &vibration) {
+            const uint32_t low = vibration.low * MaxAmplitude / 0xffff, high = vibration.high * MaxAmplitude / 0xffff;
+            const uint32_t low_pitch = vibration.low_pitch & 0x3ff, high_pitch = vibration.high_pitch & 0x3ff;
             dst[0] = 0x50 | (sequence & 0xf);
-            dst[1] = HighFrequency & 0xff;
-            dst[2] = ((high >> 4) & 0xfc) | (HighFrequency >> 8);
-            dst[3] = (high >> 12) | ((LowFrequency & 0xf) << 4);
-            dst[4] = (low & 0xc0) | (LowFrequency >> 4);
-            dst[5] = low >> 8;
+            dst[1] = low_pitch & 0xff;
+            dst[2] = (low_pitch >> 8) | ((low & 0x3f) << 2);
+            dst[3] = (low >> 6) | ((high_pitch & 0xf) << 4);
+            dst[4] = (high_pitch >> 4) | ((high & 0x3) << 6);
+            dst[5] = high >> 2;
         };
 
         std::memset(out, 0, VibrationReportSize);

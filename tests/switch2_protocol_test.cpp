@@ -81,15 +81,21 @@ int main(int argc, char **argv) {
     uint8_t rev[16]; for (int i = 0; i < 16; ++i) rev[i] = CommandUuid.b[15 - i];
     CHECK(UuidEquals(rev, 16, CommandUuid) && UuidEquals(CommandUuid.b, 16, CommandUuid) && !UuidEquals(rev, 16, ServiceUuid) && !UuidEquals(rev, 2, CommandUuid));
 
-    /* Vibration, compared with the encoder in SDL for every strength. */
-    for (uint32_t amp = 0; amp <= 0xffff; amp += 0x101) {
-        uint8_t out[VibrationReportSize]; BuildVibrationReport(out, ProductIdProController2, 0x23, { uint16_t(amp), uint16_t(0xffff - amp) }, { 0, uint16_t(amp) });
-        const auto sdl = [](uint16_t hf, uint16_t ha, uint16_t lf, uint16_t la, uint8_t *d) { d[0] = hf & 0xff; d[1] = ((ha >> 4) & 0xfc) | ((hf >> 8) & 3); d[2] = (ha >> 12) | (lf << 4); d[3] = (la & 0xc0) | ((lf >> 4) & 0x3f); d[4] = la >> 8; };
-        uint8_t want[42] = {}; want[1] = want[0x11] = 0x53; sdl(0x187, (0xffff - amp) * 29000 / 0xffff, 0x112, amp * 29000 / 0xffff, want + 2); sdl(0x187, amp * 29000 / 0xffff, 0x112, 0, want + 0x12);
-        CHECK(std::memcmp(out, want, 42) == 0);
-        BuildVibrationReport(out, ProductIdJoyCon2Right, 0, { 1, 2 }, { uint16_t(amp), 0 }); std::memset(want, 0, 42); want[1] = 0x50; sdl(0x187, 0, 0x112, amp * 29000 / 0xffff, want + 2); CHECK(std::memcmp(out, want, 42) == 0);
+    /* Vibration, compared with what a console sent in a recording: pitch and strength (out of 1023) of both bands, then the bytes. */
+    {
+        struct { uint16_t lp, l, hp, h; const char *bytes; } recorded[] = { { 355, 0, 496, 0, "6301001f00" }, { 355, 6, 481, 2, "6319109e00" }, { 355, 11, 451, 2, "632d309c00" }, { 355, 25, 487, 2, "6365709e00" }, { 355, 44, 451, 9, "63b1305c02" }, { 361, 25, 457, 2, "6965909c00" }, { 364, 21, 451, 11, "6c5530dc02" }, { 370, 0, 472, 0, "7201801d00" }, { 373, 0, 457, 0, "7501901c00" }, { 373, 63, 451, 12, "75fd301c03" }, { 379, 154, 463, 26, "7b69f29c06" }, { 382, 48, 478, 2, "7ec1e09d00" }, { 384, 98, 481, 2, "8089119e00" }, { 385, 0, 490, 0, "8101a01e00" }, { 385, 86, 481, 2, "8159119e00" }, { 385, 54, 481, 2, "81d9109e00" }, { 386, 18, 481, 2, "8249109e00" }, { 387, 8, 481, 2, "8321109e00" }, { 388, 7, 481, 2, "841d109e00" }, { 388, 19, 481, 2, "844d109e00" }, { 388, 39, 481, 2, "849d109e00" }, { 391, 0, 496, 0, "8701001f00" }, { 394, 0, 481, 0, "8a01101e00" }, { 397, 254, 451, 38, "8df9339c09" }, { 406, 119, 451, 19, "96dd31dc04" } };
+        for (const auto &r : recorded) {
+            const auto scale = [](uint32_t v) { return uint16_t((v * 0xffff + 452) / 453); };
+            uint8_t out[VibrationReportSize]; const auto want = Hex(r.bytes);
+            BuildVibrationReport(out, ProductIdProController2, 0, { scale(r.l), scale(r.h), r.lp, r.hp }, {});
+            CHECK(std::memcmp(out + 2, want.data(), 5) == 0);
+        }
+        uint8_t out[VibrationReportSize], idle[] = { 0x5a, 0x81, 0x01, 0x10, 0x1e, 0x00 };
+        BuildVibrationReport(out, ProductIdJoyCon2Right, 0x3a, { 0xffff, 0xffff }, {}); CHECK(std::memcmp(out + 1, idle, 6) == 0 && out[0x12] == 0);
+        BuildVibrationReport(out, ProductIdJoyCon2Left, 0, { 0xffff, 0xffff }, {}); CHECK((out[3] >> 2 | (out[4] & 15) << 6) == 453 && (out[5] >> 6 | out[6] << 2) == 453);
     }
-    { const float nan = __builtin_nanf(""); const Vibration v = MakeVibration(nan, 7.0f), w = MakeVibration(-1.0f, 0.5f); CHECK(v.low == 0 && v.high == 0xffff && w.low == 0 && w.high == 0x7fff); }
+    CHECK(MakePitch(160.0f, 0) == 385 && MakePitch(320.0f, 0) == 481 && MakePitch(1e9f, 0) == MakePitch(1250.0f, 0) && MakePitch(1.0f, 0) == 193);
+    { const float nan = __builtin_nanf(""); const Vibration v = MakeVibration(nan, nan, 7.0f, 0.0f), w = MakeVibration(-1.0f, 160.0f, 0.5f, 640.0f); CHECK(v.low == 0 && v.high == 0xffff && v.low_pitch == 385 && v.high_pitch == 481 && w.low == 0 && w.high == 0x7fff && w.high_pitch == 577); }
 
     /* Optional: every input report from a real capture, 63 bytes each. */
     if (argc > 1) {

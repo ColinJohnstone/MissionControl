@@ -36,7 +36,7 @@ namespace ams::switch2 {
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
 
     /* Called when a game sets the vibration of a controller. The handle is that of the hid service: style, player and motor (0 left, 1 right). */
-    void SetVibration(u32 handle, float low, float high);
+    void SetVibration(u32 handle, float low, float low_hz, float high, float high_hz);
     void StopVibration();
 
     /* Called when the console wakes up or prepares for sleep or shutdown. Our connections are closed by the time this returns. */

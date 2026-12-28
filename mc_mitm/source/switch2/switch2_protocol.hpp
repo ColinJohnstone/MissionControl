@@ -131,12 +131,18 @@ namespace ams::switch2::protocol {
     size_t BuildVibrationSetup(uint8_t *out);
     size_t BuildPlaySample(uint8_t *out, uint8_t sample);
 
-    /* Vibration goes to a characteristic of its own. Packet layout and strength limit as found in SDL (SDL_hidapi_switch2.c, zlib license). */
+    /* Vibration goes to a characteristic of its own. The layout was worked out from a recording of a console (captures/usb in switch2_controller_research), */
+    /* the strength limit is the one used by SDL (SDL_hidapi_switch2.c). */
     constexpr size_t VibrationReportSize = 0x2a;
-    struct Vibration { uint16_t low, high; };   /* amplitudes, 0xffff being the strongest a game can ask for */
+    constexpr uint16_t VibrationLowDefault = 385, VibrationHighDefault = 481;   /* 160 and 320 Hz */
+    struct Vibration {
+        uint16_t low = 0, high = 0;             /* amplitudes, 0xffff being the strongest a game can ask for */
+        uint16_t low_pitch = VibrationLowDefault, high_pitch = VibrationHighDefault;
+    };
     const Uuid128 &GetVibrationUuid(uint16_t pid);
     void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right);
-    Vibration MakeVibration(float low, float high);
+    Vibration MakeVibration(float low, float low_hz, float high, float high_hz);
+    uint16_t MakePitch(float hz, uint16_t fallback);
 
     /* Compares the address from an advertisement with that of a console. */
     bool IsHostAddress(const uint8_t advertised[6], const uint8_t host[6]);

@@ -25,14 +25,14 @@ namespace ams::mitm::hid {
 
     Result HidMitmService::SendVibrationValue(u32 handle, VibrationValue value, const sf::ClientAppletResourceUserId &aruid) {
         AMS_UNUSED(aruid);
-        switch2::SetVibration(handle, value.amp_low, value.amp_high);
+        switch2::SetVibration(handle, value.amp_low, value.freq_low, value.amp_high, value.freq_high);
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     }
 
     Result HidMitmService::SendVibrationValues(u64 aruid, const sf::InPointerArray<u32> &handles, const sf::InPointerArray<VibrationValue> &values) {
         AMS_UNUSED(aruid);
         for (size_t i = 0; i < std::min(handles.GetSize(), values.GetSize()); ++i) {
-            switch2::SetVibration(handles[i], values[i].amp_low, values[i].amp_high);
+            switch2::SetVibration(handles[i], values[i].amp_low, values[i].freq_low, values[i].amp_high, values[i].freq_high);
         }
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     }

@@ -17,6 +17,8 @@
 #include "switch2_protocol.hpp"
 #include "switch2_log.hpp"
 #include "switch2_storage.hpp"
+#include "switch2_motion.hpp"
+#include "../hid_mitm/hid_shared_memory.hpp"
 #include "../mcmitm_config.hpp"
 #include "../mcmitm_initialization.hpp"
 #include "../utils.hpp"
@@ -60,18 +62,8 @@ namespace ams::switch2 {
         constexpr s64    ListenAfterConnectMs = 30'000;  /* how long to wait for further known controllers once one is connected */
         constexpr s64    ListenQuietMs        = 4'000;   /* stay out of the way while the system sets up Bluetooth */
         constexpr s64    ListenStartMs        = 12'000;
+        constexpr s64    VibrationIntervalMs  = 8;       /* a vibration fades out unless it's repeated */
         constexpr s64    VibrationIntervalManyMs = 12;   /* with more than two controllers there's less radio time for each */
-        constexpr s64    TestPulseMs = 250, TestPauseMs = 200;
-
-        /* For finding out what feels right: the C button goes through these, playing as many pulses as the number of the setting. */
-        struct VibrationSetting { const char *name; u32 scale; u8 samples; u8 interval; };
-        constexpr VibrationSetting VibrationSettings[] = {
-            { "as in build 10",               453, 1,  8 },
-            { "full strength",               1023, 1,  8 },
-            { "full strength, 3 samples",    1023, 3, 12 },
-            { "extra strength, 3 samples",   1740, 3, 12 },
-        };
-        constinit std::atomic<size_t> g_vibration_setting = 2;
         constinit std::atomic<bool> g_vibrating = false;
         constexpr s64    VibrationTimeoutMs   = 3'000;   /* in case a game leaves without switching it off */
         constexpr s64    PlayerUpdateMs       = 1'000;
@@ -268,14 +260,13 @@ namespace ams::switch2 {
         bool IsMotionEnabled() { return mitm::GetGlobalConfig()->general.enable_motion; }
 
         /* A player number of -1 stands for any. */
-        Vibration GetVibration(int player, size_t motor, s64 now, Vibration *current) {
+        Vibration GetVibration(int player, size_t motor, s64 now) {
             std::scoped_lock lk(g_vibration_lock);
             Vibration out = {};
             for (size_t i = 0; i < MaxPlayers; ++i) {
                 VibrationSlot &slot = g_vibration[i][motor];
                 if ((player < 0 || static_cast<size_t>(player) == i) && slot.updated != 0 && now < slot.updated + VibrationTimeoutMs) {
                     Strengthen(&out, slot.peak);
-                    Strengthen(current, slot.value);
                     slot.peak = slot.value;
                 }
             }
@@ -498,15 +489,15 @@ namespace ams::switch2 {
                 u8 m_lights = 0;
                 Vibration m_sent_left = {}, m_sent_right = {};
                 s64 m_vibration_sent = 0;
-                s64 m_test_start = 0, m_test_until = 0;
-                bool m_c_pressed = false;
                 int m_silences = 0;     /* how often to repeat that there's no vibration, in case it gets lost */
                 u8 m_vibration_sequence = 0;
                 u32 m_vibration_errors = 0;
 
-                s64 m_motion_us = 0;
-                float m_gyro_bias[3] = {}, m_angle[3] = {};
-                bool m_bias_known = false;
+                motion::Tracker m_motion;
+                bool m_motion_started = false;
+                u32 m_motion_last = 0;
+                s64 m_clock_checked = 0;
+                u32 m_clock_count = 0, m_clock_unit = 1'000;
                 HiddbgHdlsHandle m_handle = {};
                 u32 m_report_count = 0, m_last_buttons = 0;
                 Result m_last_state_result = ResultSuccess();
@@ -745,13 +736,6 @@ namespace ams::switch2 {
                         m_last_buttons = report.buttons;
                     }
 
-                    if (const bool pressed = (report.buttons & Button_C) != 0; std::exchange(m_c_pressed, pressed) != pressed && pressed && IsRumbleEnabled()) {
-                        const size_t setting = (g_vibration_setting + 1) % util::size(VibrationSettings);
-                        g_vibration_setting = setting;
-                        m_test_start = NowMs();
-                        m_test_until = m_test_start + (setting + 1) * (TestPulseMs + TestPauseMs);
-                        log::Write("[%zu] rumble setting %zu: %s", m_index, setting + 1, VibrationSettings[setting].name);
-                    }
                     if (m_dropped) {
                         constexpr u32 AnyButton = 0x03ffffff;
                         const bool pressed = (report.buttons & AnyButton) != 0;
@@ -785,26 +769,12 @@ namespace ams::switch2 {
                     if (m_step != Step::Running || !IsRumbleEnabled()) {
                         return;
                     }
-                    const VibrationSetting &setting = VibrationSettings[g_vibration_setting];
-                    const s64 interval = CountLinks() > 2 ? VibrationIntervalManyMs : setting.interval;
+                    const s64 interval = CountLinks() > 2 ? VibrationIntervalManyMs : VibrationIntervalMs;
                     if (now < m_vibration_sent + interval) {
                         return;
                     }
-                    /* Begin with the strongest there was since the last packet, then go on with what's asked for now. */
-                    VibrationSamples samples = {};
-                    if (m_attached) {
-                        samples.left[0]  = GetVibration(m_player, 0, now, &samples.left[1]);
-                        samples.right[0] = GetVibration(m_player, 1, now, &samples.right[1]);
-                    }
-                    if (now < m_test_until) {
-                        const bool on = (now - m_test_start) % (TestPulseMs + TestPauseMs) < TestPulseMs;
-                        const Vibration pulse = on ? MakeVibration(0.33f, 160.0f, 0.1f, 320.0f) : Vibration{};
-                        samples.left[0] = samples.left[1] = samples.right[0] = samples.right[1] = pulse;
-                    }
-                    samples.left[2]  = samples.left[1];
-                    samples.right[2] = samples.right[1];
-
-                    const Vibration &left = samples.left[0], &right = samples.right[0];
+                    const Vibration left  = m_attached ? GetVibration(m_player, 0, now) : Vibration{};
+                    const Vibration right = m_attached ? GetVibration(m_player, 1, now) : Vibration{};
                     const bool silent = (left.low | left.high | right.low | right.high) == 0;
                     if (!silent) {
                         m_silences = 3;
@@ -819,7 +789,7 @@ namespace ams::switch2 {
                     m_vibration_sent = now;
 
                     u8 report[VibrationReportSize];
-                    BuildVibrationReport(report, m_pid, m_vibration_sequence++, samples, setting.samples, setting.scale);
+                    BuildVibrationReport(report, m_pid, m_vibration_sequence++, left, right);
                     const Result rc = this->Write(GetVibrationUuid(m_pid), report, sizeof(report));
                     if (R_FAILED(rc) && m_vibration_errors++ < 5) {
                         log::Write("[%zu] vibration not sent: 0x%x", m_index, rc.GetValue());
@@ -1096,35 +1066,40 @@ namespace ams::switch2 {
                 }
 
                 void UpdateMotion(const InputReport &report, HiddbgHdlsState *state) {
+                    /* The controller counts in milliseconds. Its own clock is better than ours, since reports arrive in bursts. */
+                    const u32 elapsed = std::exchange(m_motion_started, true) ? report.counter - m_motion_last : 0;
+                    m_motion_last = report.counter;
+
+                    /* Make sure that it really is milliseconds. */
                     const s64 now = os::GetSystemTick().ToTimeSpan().GetMicroSeconds();
-                    const s64 last = std::exchange(m_motion_us, now), elapsed = last != 0 ? now - last : 0;
+                    if (m_clock_checked == 0 || now > m_clock_checked + 10'000'000) {
+                        m_clock_checked = now;
+                        m_clock_count   = report.counter;
+                    } else if (now >= m_clock_checked + 2'000'000) {
+                        const u32 count = report.counter - m_clock_count;
+                        const u32 unit  = count > 0 ? static_cast<u32>((now - m_clock_checked) / count) : 0;
+                        const u32 used  = unit >= 900 && unit <= 1'100 ? 1'000 : unit >= 1 && unit <= 100'000 ? unit : m_clock_unit;
+                        if (std::abs(static_cast<s32>(used - m_clock_unit)) * 10 > static_cast<s32>(m_clock_unit)) {
+                            log::Write("[%zu] the controller counts in units of %u us", m_index, used);
+                            m_clock_unit = used;
+                        }
+                        m_clock_checked = now;
+                        m_clock_count   = report.counter;
+                    }
+
                     if (!IsMotionEnabled() || !report.has_motion) {
                         return;
                     }
+                    const auto sample = m_motion.Update(report.accel, report.gyro, elapsed < 100'000 / m_clock_unit ? elapsed * m_clock_unit : 0);
 
-                    /* Follow the small offset the gyroscope has while lying still. */
-                    constexpr float StillRange = 20.0f, BiasRate = 0.002f;
-                    bool still = true;
-                    for (size_t i = 0; i < 3; ++i) {
-                        still = still && std::abs(report.gyro[i] - m_gyro_bias[i]) < StillRange + (m_bias_known ? 0.0f : 60.0f);
-                    }
-                    for (size_t i = 0; i < 3; ++i) {
-                        if (still) {
-                            m_gyro_bias[i] += (report.gyro[i] - m_gyro_bias[i]) * (m_bias_known ? BiasRate : 1.0f);
-                        }
-                        /* In turns, as the system counts them. */
-                        const float turns_per_second = (report.gyro[i] - m_gyro_bias[i]) * (2000.0f / 32767.0f / 360.0f);
-                        if (elapsed > 0 && elapsed < 100'000) {
-                            m_angle[i] += turns_per_second * elapsed / 1'000'000.0f;
-                        }
-                    }
-                    m_bias_known = m_bias_known || still;
-
-                    /* The system expects the direction of gravity, the sensor reports what is holding the controller up. */
-                    constexpr float G = 8.0f / 32767.0f;
-                    state->six_axis_sensor_acceleration = { -report.accel[0] * G, -report.accel[1] * G, -report.accel[2] * G };
-                    state->six_axis_sensor_angle        = { m_angle[0], m_angle[1], m_angle[2] };
+                    /* The system accepts this, but doesn't seem to pass it on to games. That's why they also get it from us directly. */
+                    state->six_axis_sensor_acceleration = { sample.acceleration[0], sample.acceleration[1], sample.acceleration[2] };
+                    state->six_axis_sensor_angle        = { sample.angle[0], sample.angle[1], sample.angle[2] };
                     state->attribute = HiddbgHdlsAttribute_HasVirtualSixAxisSensorAcceleration | HiddbgHdlsAttribute_HasVirtualSixAxisSensorAngle;
+                    if (m_player >= 0) {
+                        using mitm::hid::Sensor;
+                        mitm::hid::shared_memory::AddMotion(m_player, m_pid == ProductIdJoyCon2Left ? Sensor::JoyLeft : m_pid == ProductIdJoyCon2Right ? Sensor::JoyRight : Sensor::FullKey, sample);
+                    }
                 }
 
                 void UpdateState(const InputReport &report) {
@@ -1158,9 +1133,10 @@ namespace ams::switch2 {
                         const Stick stick = NormalizeStick(report.right, m_right_calibration);
                         state.analog_stick_r = { stick.x, stick.y };
                     }
-                    this->UpdateMotion(report, &state);
                     state.battery_level = m_power.level;
                     state.flags = (m_power.powered ? BIT(0) : 0) | (m_power.charging ? BIT(1) : 0);
+
+                    this->UpdateMotion(report, &state);
 
                     const Result rc = hiddbgSetHdlsState(m_handle, &state);
                     if (rc.GetValue() != m_last_state_result.GetValue()) {
@@ -1271,9 +1247,10 @@ namespace ams::switch2 {
                     }
                     if (now >= m_next_vibration_log) {
                         m_next_vibration_log = now + 30'000;
+                        mitm::hid::shared_memory::LogMotion();
                         const u32 low = g_vibration_strongest_low.exchange(0), high = g_vibration_strongest_high.exchange(0);
                         if (low != 0 || high != 0) {
-                            log::Write("strongest vibration asked for in 30s: low=%u%% high=%u%%, rumble setting %zu", low * 100 / 0xffff, high * 100 / 0xffff, g_vibration_setting + 1);
+                            log::Write("strongest vibration asked for in 30s: low=%u%% high=%u%%", low * 100 / 0xffff, high * 100 / 0xffff);
                         }
                     }
                     if (const u32 calls = g_vibration_calls; calls > 0 && !m_logged_vibration) {
@@ -1738,7 +1715,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 11), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 12), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -2081,6 +2058,10 @@ namespace ams::switch2 {
             g_vibration_strongest_high = std::max<u32>(g_vibration_strongest_high, slot.value.high);
         }
         ++g_vibration_calls;
+    }
+
+    bool IsMotionWanted() {
+        return IsMotionEnabled() && (g_known.count > 0 || CountLinks() > 0);
     }
 
     void StopVibration() {

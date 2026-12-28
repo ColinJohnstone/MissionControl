@@ -39,6 +39,9 @@ namespace ams::switch2 {
     void SetVibration(u32 handle, float low, float low_hz, float high, float high_hz);
     void StopVibration();
 
+    /* Whether there are controllers whose motion games could be interested in. */
+    bool IsMotionWanted();
+
     /* Called when the console wakes up or prepares for sleep or shutdown. Our connections are closed by the time this returns. */
     void NotifyPowerState(bool awake);
 

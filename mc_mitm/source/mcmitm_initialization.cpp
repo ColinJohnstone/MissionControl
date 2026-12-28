@@ -130,7 +130,7 @@ namespace ams::mitm {
         // Launch additional modules
         ams::usb::Launch();
         ams::switch2::Launch();
-        if (GetGlobalConfig()->switch2.enable && GetGlobalConfig()->general.enable_rumble) {
+        if (GetGlobalConfig()->switch2.enable && (GetGlobalConfig()->general.enable_rumble || GetGlobalConfig()->general.enable_motion)) {
             ams::mitm::hid::Launch();
         }
 

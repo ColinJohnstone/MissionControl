@@ -237,13 +237,13 @@ namespace ams::switch2::protocol {
         return { convert(low), convert(high), MakePitch(low_hz, VibrationLowDefault), MakePitch(high_hz, VibrationHighDefault) };
     }
 
-    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, const VibrationSamples &samples, size_t count, uint32_t scale) {
+    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right) {
         /* The motors can be driven harder than is good for them. These are within what BlueRetro has been using. */
-        constexpr uint32_t MaxLow = 808, MaxHigh = 380;
+        constexpr uint32_t Scale = 1023, MaxLow = 808, MaxHigh = 380;
 
         /* Pitch and amplitude of the low band, then the same for the high band, 10 bits each. */
         const auto encode = [&](uint8_t *dst, const Vibration &vibration) {
-            uint32_t low = vibration.low * scale / 0xffff, high = vibration.high * scale / 0xffff;
+            uint32_t low = vibration.low * Scale / 0xffff, high = vibration.high * Scale / 0xffff;
             low  = low  < MaxLow  ? low  : MaxLow;
             high = high < MaxHigh ? high : MaxHigh;
             if (vibration.low != 0 || vibration.high != 0) {
@@ -252,25 +252,20 @@ namespace ams::switch2::protocol {
                 high = high > 2 ? high : 2;
             }
             const uint32_t low_pitch = vibration.low_pitch & 0x3ff, high_pitch = vibration.high_pitch & 0x3ff;
-            dst[0] = low_pitch & 0xff;
-            dst[1] = (low_pitch >> 8) | ((low & 0x3f) << 2);
-            dst[2] = (low >> 6) | ((high_pitch & 0xf) << 4);
-            dst[3] = (high_pitch >> 4) | ((high & 0x3) << 6);
-            dst[4] = high >> 2;
-        };
-        const auto fill = [&](uint8_t *dst, const Vibration *source) {
-            dst[0] = 0x40 | (count << 4) | (sequence & 0xf);
-            for (size_t i = 0; i < count; ++i) {
-                encode(dst + 1 + 5 * i, source[i]);
-            }
+            dst[0] = 0x50 | (sequence & 0xf);   /* one sample; there's room for up to three, but that didn't feel any stronger */
+            dst[1] = low_pitch & 0xff;
+            dst[2] = (low_pitch >> 8) | ((low & 0x3f) << 2);
+            dst[3] = (low >> 6) | ((high_pitch & 0xf) << 4);
+            dst[4] = (high_pitch >> 4) | ((high & 0x3) << 6);
+            dst[5] = high >> 2;
         };
 
         std::memset(out, 0, VibrationReportSize);
         if (pid == ProductIdProController2) {
-            fill(out + 0x01, samples.left);
-            fill(out + 0x11, samples.right);
+            encode(out + 0x01, left);
+            encode(out + 0x11, right);
         } else {
-            fill(out + 0x01, pid == ProductIdJoyCon2Left ? samples.left : samples.right);
+            encode(out + 0x01, pid == ProductIdJoyCon2Left ? left : right);
         }
     }
 

@@ -140,10 +140,7 @@ namespace ams::switch2::protocol {
         uint16_t low_pitch = VibrationLowDefault, high_pitch = VibrationHighDefault;
     };
     const Uuid128 &GetVibrationUuid(uint16_t pid);
-    /* A packet holds up to three samples per motor, to be played one after the other. scale is the amplitude (out of 1023) to use for the strongest vibration. */
-    constexpr size_t MaxVibrationSamples = 3;
-    struct VibrationSamples { Vibration left[MaxVibrationSamples], right[MaxVibrationSamples]; };
-    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, const VibrationSamples &samples, size_t count, uint32_t scale);
+    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right);
     Vibration MakeVibration(float low, float low_hz, float high, float high_hz);
     uint16_t MakePitch(float hz, uint16_t fallback);
 

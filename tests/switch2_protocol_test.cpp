@@ -88,15 +88,15 @@ int main(int argc, char **argv) {
             const auto scale = [](uint32_t v) { return uint16_t((v * 0xffff + 1022) / 1023); };
             uint8_t out[VibrationReportSize]; const auto want = Hex(r.bytes);
             const Vibration v = { scale(r.l), scale(r.h), r.lp, r.hp };
-            BuildVibrationReport(out, ProductIdProController2, 0, { { v, v, v }, { {}, v, v } }, 1, 1023); CHECK(out[1] == 0x50 && out[0x11] == 0x50 && out[7] == 0 && out[0x17] == 0);
+            BuildVibrationReport(out, ProductIdProController2, 0, v, {}); CHECK(out[1] == 0x50 && out[0x11] == 0x50 && out[7] == 0 && out[0x17] == 0);
             CHECK(std::memcmp(out + 2, want.data(), 5) == 0);
         }
         uint8_t out[VibrationReportSize], idle[] = { 0x5a, 0x81, 0x01, 0x10, 0x1e, 0x00 };
         const Vibration full = { 0xffff, 0xffff }, tap = { 0x5555, 0 };
-        BuildVibrationReport(out, ProductIdJoyCon2Right, 0x3a, { { full }, {} }, 1, 1023); CHECK(std::memcmp(out + 1, idle, 6) == 0 && out[0x12] == 0);
+        BuildVibrationReport(out, ProductIdJoyCon2Right, 0x3a, full, {}); CHECK(std::memcmp(out + 1, idle, 6) == 0 && out[0x12] == 0);
         const auto low = [](const uint8_t *d) { return d[1] >> 2 | (d[2] & 15) << 6; }; const auto high = [](const uint8_t *d) { return d[3] >> 6 | d[4] << 2; };
-        BuildVibrationReport(out, ProductIdJoyCon2Left, 0, { { full, tap, {} }, {} }, 3, 1023); CHECK(out[1] == 0x70 && low(out + 2) == 808 && high(out + 2) == 380 && low(out + 7) == 341 && high(out + 7) == 2 && low(out + 12) == 0 && high(out + 12) == 0 && out[17] == 0);
-        BuildVibrationReport(out, ProductIdProController2, 0, { { full, full, full }, { full, full, full } }, 3, 4000); CHECK(low(out + 2) == 808 && high(out + 0x12) == 380 && out[0x21] == 0);
+        BuildVibrationReport(out, ProductIdJoyCon2Left, 0, full, tap); CHECK(out[1] == 0x50 && low(out + 2) == 808 && high(out + 2) == 380 && out[7] == 0 && out[17] == 0);
+        BuildVibrationReport(out, ProductIdProController2, 0, full, tap); CHECK(low(out + 2) == 808 && low(out + 0x12) == 341 && high(out + 0x12) == 2 && out[0x21] == 0);
     }
     CHECK(MakePitch(160.0f, 0) == 385 && MakePitch(320.0f, 0) == 481 && MakePitch(1e9f, 0) == MakePitch(1250.0f, 0) && MakePitch(1.0f, 0) == 193);
     { const float nan = __builtin_nanf(""); const Vibration v = MakeVibration(nan, nan, 7.0f, 0.0f), w = MakeVibration(-1.0f, 160.0f, 0.5f, 640.0f); CHECK(v.low == 0 && v.high == 0xffff && v.low_pitch == 385 && v.high_pitch == 481 && w.low == 0 && w.high == 0x7fff && w.high_pitch == 577); }

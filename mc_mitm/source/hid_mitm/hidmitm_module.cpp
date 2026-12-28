@@ -15,6 +15,8 @@
  */
 #include "hidmitm_module.hpp"
 #include "hid_mitm_service.hpp"
+#include "hid_shared_memory.hpp"
+#include "../mcmitm_config.hpp"
 #include <stratosphere.hpp>
 
 namespace ams::mitm::hid {
@@ -59,7 +61,7 @@ namespace ams::mitm::hid {
         }
 
         constexpr s32 ThreadPriority = -6;
-        constexpr size_t ThreadStackSize = 0x1000;
+        constexpr size_t ThreadStackSize = 0x4000;
         alignas(os::ThreadStackAlignment) constinit u8 g_thread_stack[ThreadStackSize];
         constinit os::ThreadType g_thread;
         constinit bool g_launched = false;
@@ -72,6 +74,10 @@ namespace ams::mitm::hid {
     }
 
     void Launch() {
+        if (GetGlobalConfig()->general.enable_motion) {
+            shared_memory::Launch();
+        }
+
         R_ABORT_UNLESS(os::CreateThread(&g_thread,
             HidMitmThreadFunction,
             nullptr,

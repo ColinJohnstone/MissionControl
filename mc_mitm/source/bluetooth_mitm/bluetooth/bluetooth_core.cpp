@@ -37,6 +37,12 @@ namespace ams::bluetooth::core {
         os::Event g_custom_data_event(os::EventClearMode_AutoClear);
         os::Event g_data_read_event(os::EventClearMode_AutoClear);
 
+        struct InjectedInquiryStatus { bool started; u32 services; };
+        os::Event g_inject_event(os::EventClearMode_ManualClear);
+        constinit os::SdkMutex g_inject_lock;
+        constinit InjectedInquiryStatus g_injected[4] = {};
+        constinit size_t g_injected_count = 0;
+
     }
 
     bool IsInitialized() {
@@ -80,6 +86,48 @@ namespace ams::bluetooth::core {
         std::memcpy(&g_event_info, data, size);
 
         g_system_event_fwd.Signal();
+    }
+
+    os::Event *GetInjectEvent() {
+        return &g_inject_event;
+    }
+
+    void InjectInquiryStatus(bool started, u32 services) {
+        {
+            std::scoped_lock lk(g_inject_lock);
+            if (g_injected_count < util::size(g_injected)) {
+                g_injected[g_injected_count++] = { started, services };
+            }
+        }
+        g_inject_event.Signal();
+    }
+
+    void HandleInjectedEvents() {
+        for (;;) {
+            InjectedInquiryStatus next;
+            {
+                std::scoped_lock lk(g_inject_lock);
+                if (g_injected_count == 0) {
+                    return;
+                }
+                next = g_injected[0];
+                --g_injected_count;
+                for (size_t i = 0; i < g_injected_count; ++i) {
+                    g_injected[i] = g_injected[i + 1];
+                }
+            }
+
+            {
+                std::scoped_lock lk(g_event_info_lock);
+                std::memset(&g_event_info, 0, sizeof(g_event_info));
+                g_event_info.inquiry_status.v12.status       = next.started ? BtdrvInquiryStatus_Started : BtdrvInquiryStatus_Stopped;
+                g_event_info.inquiry_status.v12.service_mask = next.services;
+                g_current_event_type = BtdrvEventType_InquiryStatus;
+            }
+            g_data_read_event.Clear();
+            g_system_event_fwd.Signal();
+            g_data_read_event.TimedWait(TimeSpan::FromMilliSeconds(1000));
+        }
     }
 
     inline void ModifyEventInfov1(bluetooth::EventInfo *event_info, BtdrvEventType event_type) {

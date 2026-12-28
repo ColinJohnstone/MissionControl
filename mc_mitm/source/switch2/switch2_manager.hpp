@@ -27,6 +27,11 @@ namespace ams::switch2 {
     /* Called from the Bluetooth core event thread when the console starts or stops searching for controllers. */
     void NotifyInquiryStatus(bool started);
 
+    /* Called when the system starts or stops a search. Returns true if it was our turn to search, in which case the system's request must not be carried out. */
+    bool AbsorbStartInquiry(u32 services, s64 duration);
+    bool AbsorbStopInquiry();
+    void NotifyStartInquiryResult(Result result);
+
     /* Called from the Bluetooth core event thread for every BLE event. Returns true if the event was ours and must not reach btm. */
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
 

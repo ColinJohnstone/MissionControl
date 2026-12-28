@@ -51,13 +51,34 @@ namespace ams::mitm::bluetooth {
     }
 
     Result BtdrvMitmService::EnableBluetooth() {
-        R_TRY(btdrvEnableBluetoothFwd(m_forward_service.get()));
+        R_TRY(this->FinishBleCommand(2, false, btdrvEnableBluetoothFwd(m_forward_service.get())));
         ams::bluetooth::core::SignalEnabled();
 
         // Wait until mc.mitm module initialisation has completed before returning
         ams::mitm::WaitInitialized();
 
         R_SUCCEED();
+    }
+
+    Result BtdrvMitmService::DisableBluetooth() {
+        R_RETURN(this->FinishBleCommand(3, false, btdrvBleCommandFwd(m_forward_service.get(), 3)));
+    }
+
+    // The search for Switch 2 controllers takes turns with the system's own, as they can't run at the same time
+    Result BtdrvMitmService::StartInquiry(u32 services, s64 duration) {
+        const bool is_btm = m_client_info.program_id == ncm::SystemProgramId::Btm;
+        R_SUCCEED_IF(is_btm && switch2::AbsorbStartInquiry(services, duration));
+
+        const Result result = btdrvStartInquiryFwd(m_forward_service.get(), services, duration);
+        if (is_btm) {
+            switch2::NotifyStartInquiryResult(result);
+        }
+        R_RETURN(result);
+    }
+
+    Result BtdrvMitmService::StopInquiry() {
+        R_SUCCEED_IF(m_client_info.program_id == ncm::SystemProgramId::Btm && switch2::AbsorbStopInquiry());
+        R_RETURN(btdrvBleCommandFwd(m_forward_service.get(), 9));
     }
 
     Result BtdrvMitmService::GetEventInfo(sf::Out<ams::bluetooth::EventType> out_type, const sf::OutPointerBuffer &out_buffer) {

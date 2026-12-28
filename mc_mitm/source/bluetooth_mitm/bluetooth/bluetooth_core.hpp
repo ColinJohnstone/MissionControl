@@ -35,4 +35,9 @@ namespace ams::bluetooth::core {
     Result GetEventInfo(ncm::ProgramId program_id, bluetooth::EventType *type, void *buffer, size_t size);
     void HandleEvent();
 
+    /* Tells the system that a search for controllers has started or stopped. Delivered by the event thread, in between real events. */
+    void InjectInquiryStatus(bool started, u32 services);
+    os::Event *GetInjectEvent();
+    void HandleInjectedEvents();
+
 }

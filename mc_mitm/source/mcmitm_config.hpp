@@ -46,7 +46,6 @@ namespace ams::mitm {
             bool enable;
             bool enable_log;
             bool remember;
-            bool keep_connected;
         } switch2;
     };
 

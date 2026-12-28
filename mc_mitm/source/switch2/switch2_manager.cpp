@@ -43,8 +43,11 @@ namespace ams::switch2 {
         constexpr u8     InvalidClientIf      = 0xff;
         constexpr u16    AttMtu               = 0x200;
         constexpr s64    TickIntervalMs       = 50;
-        constexpr s64    ScanWindowMs         = 20'000;  /* the console repeats its own search every 12 seconds or so while pairing */
-        constexpr s64    ScanLingerMs         = 4'000;   /* bridges the gaps between those searches */
+        constexpr s64    TurnMs               = 6'000;   /* our share of the time while the console searches for controllers; its own turns take 11 seconds */
+        constexpr s64    MaxTurnMs            = 14'000;  /* the system restarts Bluetooth if a search hasn't ended after 22 seconds */
+        constexpr s64    TurnResetMs          = 5'000;
+        constexpr s64    StuckInquiryMs       = 30'000;
+        constexpr s64    RescanMs             = 60'000;  /* in case a scan ended without us noticing */
         constexpr s64    ScanEventGraceMs     = 1'000;
         constexpr s64    RegisterTimeoutMs    = 3'000;
         constexpr s64    ConnectTimeoutMs     = 12'000;
@@ -135,8 +138,14 @@ namespace ams::switch2 {
         constinit std::atomic<bool> g_registering  = false;
         constinit std::atomic<bool> g_scanning     = false;
         constinit std::atomic<u8>   g_client_if    = InvalidClientIf;
-        constinit std::atomic<bool> g_inquiry_started = false;
-        constinit std::atomic<bool> g_inquiry_stopped = false;
+
+        /* The system's search for controllers. It never finishes if we touch the BLE scanner in the meantime, which makes the system restart Bluetooth. */
+        /* So we take turns: during ours the system is merely told that its search is running. */
+        enum class Inquiry : u8 { None, System, Ours };
+        constinit std::atomic<Inquiry> g_inquiry = Inquiry::None;
+        constinit std::atomic<bool> g_next_turn_ours = true;
+        constinit std::atomic<s64>  g_inquiry_started = 0, g_inquiry_ended = 0;
+        constinit std::atomic<bool> g_turn_cancelled = false;
 
         constexpr u32 InvalidConnId = 0xffffffff;
         constinit std::atomic<u32> g_conn_ids[MaxControllers] = { InvalidConnId, InvalidConnId, InvalidConnId, InvalidConnId };
@@ -156,6 +165,7 @@ namespace ams::switch2 {
         constinit os::SdkMutex g_system_clients_lock;
         constinit u8 g_system_clients[MaxSystemClients] = {};
         constinit size_t g_system_client_count = 0;
+        constinit std::atomic<bool> g_seen_system_clients = false;
 
         void UpdateSystemClients(u8 client_if, bool registered) {
             std::scoped_lock lk(g_system_clients_lock);
@@ -167,6 +177,7 @@ namespace ams::switch2 {
                     return;
                 }
             }
+            g_seen_system_clients = g_seen_system_clients || registered;
             if (registered && g_system_client_count < MaxSystemClients) {
                 g_system_clients[g_system_client_count++] = client_if;
             }
@@ -201,11 +212,9 @@ namespace ams::switch2 {
         constinit std::atomic<bool> g_used_scanner    = false;
         constinit std::atomic<int>  g_own_filter_events = 0;
 
-        /* The system switches Bluetooth LE off and on again now and then, cutting off every controller. */
+        /* Switching Bluetooth LE off ends every connection and scan, without us being told in any other way. */
         constinit std::atomic<bool> g_ble_enabled      = true;
         constinit std::atomic<bool> g_ble_lost         = false;
-        constinit std::atomic<bool> g_disable_absorbed = false;
-        constinit std::atomic<bool> g_links_active     = false;
         constinit std::atomic<s64>  g_last_system_call = 0;
 
         constinit std::atomic<bool> g_awake = true;
@@ -280,6 +289,7 @@ namespace ams::switch2 {
         constexpr u8 OpTypeHidEvent   = 0xf1;
         constexpr u8 OpTypeSystemCall = 0xf2;
         constexpr u8 OpTypeUnread     = 0xf3;
+        constexpr u8 OpTypeInquiry    = 0xf4;
 
         u64 PackAddress(const bluetooth::Address &address) {
             u64 out = 0;
@@ -433,13 +443,12 @@ namespace ams::switch2 {
                     m_client_if = client_if;
                     m_method  = method;
                     m_new     = is_new;
-                    g_links_active = true;
                     g_addresses[m_index] = PackAddress(address);
                     g_isolated = true;
 
                     /* A report takes up three packets, so ask for a short interval and enough time in each for all of them. No latency, 3s supervision timeout. */
                     const u16 interval = g_connect_timeouts == 0 ? FastInterval : SafeInterval;
-                    const BtdrvBleConnectionParameter param = { .min_conn_interval = interval, .max_conn_interval = interval, .min_ce_length = 4, .max_ce_length = 6, .slave_latency = 0, .supervision_tout = 300 };
+                    const BtdrvBleConnectionParameter param = MakeParameters(interval);
                     const Result param_result = btdrvSetBleConnectionParameter(address, &param, true);
 
                     const Result rc = btdrvConnectGattServer(client_if, address, true, 0);
@@ -666,6 +675,13 @@ namespace ams::switch2 {
                     }
 
                     if (m_step == Step::Running) {
+                        if (!m_interval_requested && now >= m_step_start + 1'000) {
+                            /* What we asked for when connecting doesn't seem to be used, so ask again now that there's a connection. */
+                            m_interval_requested = true;
+                            const BtdrvBleConnectionParameter param = MakeParameters(FastInterval);
+                            const Result rc = btdrvSetBleConnectionParameter(m_address, &param, true);
+                            log::Write("[%zu] asked for a connection interval of %u: 0x%x", m_index, FastInterval, rc.GetValue());
+                        }
                         /* We aren't always told about a lost connection. */
                         if (const s64 silence = this->GetSilence(now); silence >= SilenceTimeoutMs) {
                             log::Write("[%zu] nothing received for %lldms after %u reports", m_index, static_cast<long long>(silence), m_report_count);
@@ -717,6 +733,11 @@ namespace ams::switch2 {
                 PowerInfo m_power = { false, false, 4 };
                 bool m_power_known = false;
                 int m_power_failures = 0;
+                bool m_interval_requested = false;
+
+                static BtdrvBleConnectionParameter MakeParameters(u16 interval) {
+                    return { .min_conn_interval = interval, .max_conn_interval = interval, .min_ce_length = 4, .max_ce_length = 6, .slave_latency = 0, .supervision_tout = 300 };
+                }
                 s64 m_next_power_read = 0;
 
                 bool IsSubscribeStep() const {
@@ -932,7 +953,9 @@ namespace ams::switch2 {
                 bool m_data_path_registered = false;
                 s64 m_register_deadline = 0;
                 s64 m_retry_after = 0;
-                s64 m_scan_until = 0, m_scan_retry_after = 0;
+                s64 m_scan_retry_after = 0, m_scan_started = 0;
+                int m_busy_count = 0;
+                u32 m_last_call = 0, m_repeats = 0;
                 s64 m_started = 0, m_listen_until = 0;
                 bool m_listening = false, m_was_awake = true;
                 u32 m_scan_results = 0;
@@ -943,6 +966,10 @@ namespace ams::switch2 {
 
                 static const char *GetSystemCallName(u32 command) {
                     switch (command) {
+                        case 2:  return "EnableBluetooth";
+                        case 3:  return "DisableBluetooth";
+                        case 8:  return "StartInquiry";
+                        case 9:  return "StopInquiry";
                         case 47: return "EnableBle";
                         case 48: return "DisableBle";
                         case 55: return "StartBleScan";
@@ -973,6 +1000,8 @@ namespace ams::switch2 {
 
                     if (g_ble_lost.exchange(false)) {
                         CloseAll("the console switched Bluetooth LE off");
+                        m_data_path_registered = false;
+                        m_logged_clients = false;
                     }
                     if (const bool awake = g_awake; awake != m_was_awake) {
                         m_was_awake = awake;
@@ -982,24 +1011,16 @@ namespace ams::switch2 {
                                 this->StopScan();
                             }
                             CloseAll("the console is going to sleep");
-                            g_links_active = false;
+                            if (g_inquiry == Inquiry::Ours) {
+                                EndTurn(now);
+                            }
                             g_sleep_ready_event.Signal();
                         }
                         /* Give the system time to set up Bluetooth again. */
                         g_last_system_call = now;
-                        m_scan_until = 0;
                     }
                     if (!m_was_awake) {
                         return;
-                    }
-
-                    /* Only search while the console does. Searching takes radio time away from connected controllers. */
-                    if (g_inquiry_stopped.exchange(false)) {
-                        m_scan_until = std::min(m_scan_until, now + ScanLingerMs);
-                    }
-                    if (g_inquiry_started.exchange(false)) {
-                        log::Write("console started searching for controllers");
-                        m_scan_until = now + ScanWindowMs;
                     }
 
                     for (auto &controller : g_controllers) {
@@ -1008,11 +1029,8 @@ namespace ams::switch2 {
                         controller.RequestPowerInfo(now);
                     }
 
-                    g_links_active = HasLinks();
                     if (g_extend_scan.exchange(false)) {
                         m_listen_until = now + ListenAfterConnectMs;
-                        /* Leave time to pair another one. */
-                        m_scan_until = std::max(m_scan_until, now + ScanWindowMs);
                     }
 
                     if (g_connect_failed.exchange(false)) {
@@ -1041,9 +1059,22 @@ namespace ams::switch2 {
                     }
 
                     /* Besides looking for new controllers, listen for known ones that are calling us. */
-                    const bool searching  = now < m_scan_until;
+                    if (g_inquiry == Inquiry::Ours) {
+                        const s64 elapsed = now - g_inquiry_started;
+                        if (g_turn_cancelled || elapsed >= MaxTurnMs || (elapsed >= TurnMs && !IsAnySettingUp())) {
+                            if (g_scanning) {
+                                this->StopScan();
+                            }
+                            EndTurn(now);
+                        }
+                    } else if (g_inquiry == Inquiry::System && now >= g_inquiry_started + StuckInquiryMs) {
+                        log::Write("the console's search never ended");
+                        g_inquiry = Inquiry::None;
+                    }
+
+                    const bool searching  = g_inquiry == Inquiry::Ours;
                     const bool listening  = !searching && this->WantListen(now);
-                    const bool want_scan  = g_ble_enabled && (searching || listening) && this->CanConnect();
+                    const bool want_scan  = g_ble_enabled && g_inquiry != Inquiry::System && (searching || listening) && this->CanConnect();
                     if (listening != m_listening) {
                         m_listening = listening;
                         log::Write(listening ? "listening for known controllers" : "no longer listening for known controllers");
@@ -1057,7 +1088,7 @@ namespace ams::switch2 {
                         }
                     }
 
-                    if (g_scanning && !want_scan) {
+                    if (g_scanning && (!want_scan || now >= m_scan_started + RescanMs)) {
                         this->StopScan();
                     } else if (want_scan && !g_scanning && !g_registering && now >= m_scan_retry_after) {
                         this->StartScan(now);
@@ -1073,11 +1104,22 @@ namespace ams::switch2 {
                     }
 
                     if (event.op_type >= OpTypeCoreEvent) {
+                        /* The system sometimes repeats the same request many times over. */
+                        const u32 call = event.op_type == OpTypeSystemCall ? event.value : 0;
+                        m_repeats   = call != 0 && call == m_last_call ? m_repeats + 1 : 0;
+                        m_last_call = call;
+                        if (m_repeats >= 5) {
+                            if (m_repeats == 5) {
+                                log::Write("(more of the same)");
+                            }
+                            return;
+                        }
                         if (m_traced++ < 2000) {
                             switch (event.op_type) {
                                 case OpTypeCoreEvent:  log::Write("system core event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
                                 case OpTypeHidEvent:   log::Write("system hid event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
                                 case OpTypeSystemCall: log::Write("system called %s: 0x%x%s", GetSystemCallName(event.value), event.result, event.status ? ", handled by us" : ""); break;
+                                case OpTypeInquiry:    log::Write("the console's own search has %s", event.status ? "started" : "ended"); break;
                                 case OpTypeUnread:     log::Write("the system didn't pick up BLE event type=%u, moving on", event.value); break;
                                 default: break;
                             }
@@ -1104,6 +1146,10 @@ namespace ams::switch2 {
                             }
                             break;
 
+                        case BtdrvBleEventType_ConnectionUpdate:
+                            log::Write("connection interval is now %u (x1.25ms), result=0x%x conn_id=%u", event.value, event.result, event.conn_id);
+                            break;
+
                         case BtdrvBleEventType_ClientNotify:
                             if (auto *controller = Find(event.conn_id)) {
                                 this->HandleNotify(controller, event);
@@ -1121,6 +1167,18 @@ namespace ams::switch2 {
                     return std::any_of(std::begin(g_controllers), std::end(g_controllers), [](const Controller &c) { return !c.IsIdle(); });
                 }
 
+                static bool IsAnySettingUp() {
+                    return std::any_of(std::begin(g_controllers), std::end(g_controllers), [](const Controller &c) { return c.IsSettingUp(); });
+                }
+
+                /* Hands over to the system, which starts another search right away unless the user has left the pairing screen. */
+                static void EndTurn(s64 now) {
+                    g_inquiry_ended = now;
+                    g_inquiry = Inquiry::None;
+                    log::Write("our turn to search is over");
+                    bluetooth::core::InjectInquiryStatus(false, 0);
+                }
+
                 static void CloseAll(const char *reason) {
                     for (auto &controller : g_controllers) {
                         if (!controller.IsIdle()) {
@@ -1133,8 +1191,8 @@ namespace ams::switch2 {
                     if (!IsRememberingEnabled() || !g_host_address_known || now < m_started + ListenStartMs || now < g_last_system_call + ListenQuietMs) {
                         return false;
                     }
-                    /* The system comes first if it needs the scanner for itself. */
-                    if (g_system_scanning) {
+                    /* The system comes first if it needs the scanner for itself, or is about to start its next search. */
+                    if (g_system_scanning || g_inquiry != Inquiry::None || (g_inquiry_ended != 0 && now < g_inquiry_ended + ListenQuietMs)) {
                         return false;
                     }
                     /* Listening takes radio time away from connected controllers, so don't go on forever once there is one. */
@@ -1188,9 +1246,11 @@ namespace ams::switch2 {
                         m_data_path_registered = R_SUCCEEDED(little_result) || R_SUCCEEDED(big_result);
                     }
 
-                    /* There's no point in insisting if the system's own clients are there to be used. */
-                    const int max_attempts = GetSystemClientCount() > 0 ? 1 : 3;
-                    if (m_register_attempts >= max_attempts) {
+                    /* The system's own clients are there to be used. After a restart of Bluetooth they take a moment to come back. */
+                    if (g_seen_system_clients && (GetSystemClientCount() > 0 || now < g_last_system_call + 15'000)) {
+                        return;
+                    }
+                    if (m_register_attempts >= 3) {
                         return;
                     }
 
@@ -1223,6 +1283,12 @@ namespace ams::switch2 {
                     g_scan_samples   = 0;
                     g_used_scanner   = true;
                     g_scanning       = true;
+                    m_scan_started   = now;
+                    if (g_inquiry == Inquiry::System) {
+                        /* The system got in first. */
+                        g_scanning = false;
+                        return;
+                    }
 
                     const bool shared = g_system_scanning;
                     if (shared) {
@@ -1231,7 +1297,9 @@ namespace ams::switch2 {
                     const Result filter_result = EnableFilter(false);
                     Result rc = btdrvStartBleScan();
                     Result stop_result = ResultSuccess();
-                    if (R_FAILED(rc) && !shared) {
+                    if (R_SUCCEEDED(rc)) {
+                        m_busy_count = 0;
+                    } else if (!shared && ++m_busy_count >= 4) {
                         /* Most likely a scan is running that we don't know about. If so, take note so it's started again afterwards. */
                         const Result first_result = rc;
                         stop_result = btdrvStopBleScan();
@@ -1295,7 +1363,7 @@ namespace ams::switch2 {
                         log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : returning ? "calling this console" : "looking for another console (hold its sync button)");
                     }
                     /* New controllers are only accepted while the console is searching, not whenever we happen to be listening. */
-                    const bool accept = returning || (pairing && NowMs() < m_scan_until);
+                    const bool accept = returning || (pairing && g_inquiry == Inquiry::Ours);
                     if (!g_scanning || !accept || !CanConnect()) {
                         return;
                     }
@@ -1400,7 +1468,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 7), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 8), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1487,7 +1555,7 @@ namespace ams::switch2 {
     }
 
     void Launch() {
-        if (!mitm::GetGlobalConfig()->switch2.enable || hos::GetVersion() < hos::Version_9_0_0) {
+        if (!mitm::GetGlobalConfig()->switch2.enable || hos::GetVersion() < hos::Version_12_0_0) {
             return;
         }
 
@@ -1505,12 +1573,56 @@ namespace ams::switch2 {
         if (!g_launched) {
             return;
         }
+        /* Only real events come through here, not the ones we make up during our own turn. */
         if (started) {
-            g_inquiry_started = true;
-        } else {
-            g_inquiry_stopped = true;
+            g_inquiry_started = NowMs();
+            g_inquiry = Inquiry::System;
+        } else if (g_inquiry == Inquiry::System) {
+            g_inquiry_ended = NowMs();
+            g_inquiry = Inquiry::None;
         }
-        g_wake_event.Signal();
+        Trace(OpTypeInquiry, 0, 0, 0, started);
+    }
+
+    bool AbsorbStartInquiry(u32 services, s64 duration) {
+        if (!g_launched) {
+            return false;
+        }
+        const s64 now = NowMs();
+        if (now >= g_inquiry_ended + TurnResetMs) {
+            /* The user just opened the pairing screen. */
+            g_next_turn_ours = true;
+        }
+
+        /* Said before looking at the scanner, just as our own thread claims the scanner before looking at this. */
+        g_inquiry_started = now;
+        g_turn_cancelled  = false;
+        g_inquiry         = Inquiry::System;
+        const bool ours = g_ble_enabled && g_awake && (g_next_turn_ours || g_scanning);
+        g_next_turn_ours = !ours;
+        if (ours) {
+            g_inquiry = Inquiry::Ours;
+            bluetooth::core::InjectInquiryStatus(true, services);
+        }
+        Trace(OpTypeSystemCall, 8, 0, static_cast<u32>(duration / 1'000'000), ours);
+        return ours;
+    }
+
+    void NotifyStartInquiryResult(Result result) {
+        if (g_launched && R_FAILED(result)) {
+            g_inquiry = Inquiry::None;
+            Trace(OpTypeSystemCall, 8, 0, result.GetValue(), false);
+        }
+    }
+
+    bool AbsorbStopInquiry() {
+        if (!g_launched) {
+            return false;
+        }
+        const bool ours = g_inquiry == Inquiry::Ours;
+        g_turn_cancelled = ours;
+        Trace(OpTypeSystemCall, 9, 0, 0, ours);
+        return ours;
     }
 
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info) {
@@ -1687,11 +1799,6 @@ namespace ams::switch2 {
         if (!awake) {
             /* The system expects a prompt answer, so don't insist. */
             g_sleep_ready_event.TimedWait(TimeSpan::FromMilliSeconds(500));
-            if (g_disable_absorbed.exchange(false)) {
-                /* It wanted Bluetooth LE to be off, and now that matters. */
-                static_cast<void>(btdrvDisableBle());
-                g_ble_enabled = false;
-            }
         }
     }
 
@@ -1741,11 +1848,17 @@ namespace ams::switch2 {
         void NoteSystemCall(u32 command, bool flag) {
             switch (command) {
                 case 47: g_ble_enabled = true;                  break;  /* EnableBle */
+                case 3:                                                 /* DisableBluetooth */
                 case 48:                                                /* DisableBle, which ends scans and connections */
                     g_system_scanning = false;
                     g_scanning        = false;
                     g_ble_enabled     = false;
                     g_ble_lost        = true;
+                    if (g_inquiry == Inquiry::Ours) {
+                        g_turn_cancelled = true;    /* the system still expects to be told */
+                    } else {
+                        g_inquiry = Inquiry::None;
+                    }
                     g_wake_event.Signal();
                     break;
                 case 55: g_system_scanning = true;              break;
@@ -1762,18 +1875,6 @@ namespace ams::switch2 {
             return false;
         }
         g_last_system_call = NowMs();
-
-        /* The system switches Bluetooth LE off and on again some time after a controller has connected. Without sleep mode being involved, */
-        /* there's nothing to gain from it, while it would cut off our controllers. */
-        if (command == 48 && g_awake && g_links_active && mitm::GetGlobalConfig()->switch2.keep_connected) {
-            g_disable_absorbed = true;
-            Trace(OpTypeSystemCall, command, 0, 0, true);
-            return true;
-        }
-        if (command == 47 && g_disable_absorbed.exchange(false)) {
-            Trace(OpTypeSystemCall, command, 0, 0, true);
-            return true;
-        }
 
         /* While we're scanning, the system's scan is put off until we're done. Changes to its list of filters can go ahead. */
         if (!g_scanning || (command != 55 && command != 56 && command != 61)) {

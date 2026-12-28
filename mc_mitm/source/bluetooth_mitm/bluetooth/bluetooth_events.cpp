@@ -32,6 +32,8 @@ namespace ams::bluetooth::events {
         constinit os::MultiWaitHolderType g_holder_bt_core;
         constinit os::MultiWaitHolderType g_holder_bt_hid;
         constinit os::MultiWaitHolderType g_holder_bt_ble;
+        constinit os::MultiWaitHolderType g_holder_inject;
+        constexpr uintptr_t InjectUserData = 0x1000;
 
         void EventHandlerThreadFunc(void *) {
             os::InitializeMultiWait(&g_manager);
@@ -53,6 +55,10 @@ namespace ams::bluetooth::events {
                 os::LinkMultiWaitHolder(&g_manager, &g_holder_bt_ble);
             }
 
+            os::InitializeMultiWaitHolder(&g_holder_inject, core::GetInjectEvent()->GetBase());
+            os::SetMultiWaitHolderUserData(&g_holder_inject, InjectUserData);
+            os::LinkMultiWaitHolder(&g_manager, &g_holder_inject);
+
             for (;;) {
                 auto signalled_holder = os::WaitAny(&g_manager);
                 switch (os::GetMultiWaitHolderUserData(signalled_holder)) {
@@ -67,6 +73,10 @@ namespace ams::bluetooth::events {
                     case BtdrvEventType_BluetoothBle:
                         ble::GetSystemEvent()->Clear();
                         ble::HandleEvent();
+                        break;
+                    case InjectUserData:
+                        core::GetInjectEvent()->Clear();
+                        core::HandleInjectedEvents();
                         break;
                     default:
                         break;

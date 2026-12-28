@@ -27,6 +27,14 @@ Result btdrvEnableBluetoothFwd(Service* srv) {
     return serviceMitmDispatch(srv, 2);
 }
 
+Result btdrvStartInquiryFwd(Service* srv, u32 services, s64 duration) {
+    const struct {
+        u32 services;
+        s64 duration;
+    } in = { services, duration };
+    return serviceMitmDispatchIn(srv, 8, in);
+}
+
 Result btdrvInitializeHidFwd(Service* srv, Handle *out_handle, u16 version) {
     return serviceMitmDispatchIn(srv, 16, version,
         .out_handle_attrs = { SfOutHandleAttr_HipcCopy },

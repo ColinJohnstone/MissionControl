@@ -20,6 +20,9 @@
 #define AMS_BTDRV_MITM_INTERFACE_INFO(C, H)                                                                                                                                                                                             \
     AMS_SF_METHOD_INFO(C, H, 1,     Result, InitializeBluetooth,              (sf::OutCopyHandle out_handle),                                                           (out_handle))                                                   \
     AMS_SF_METHOD_INFO(C, H, 2,     Result, EnableBluetooth,                  (),                                                                                       ())                                                             \
+    AMS_SF_METHOD_INFO(C, H, 3,     Result, DisableBluetooth,                 (),                                                                                       ())                                                             \
+    AMS_SF_METHOD_INFO(C, H, 8,     Result, StartInquiry,                     (u32 services, s64 duration),                                                             (services, duration),   hos::Version_12_0_0)                    \
+    AMS_SF_METHOD_INFO(C, H, 9,     Result, StopInquiry,                      (),                                                                                       ())                                                             \
     AMS_SF_METHOD_INFO(C, H, 15,    Result, GetEventInfo,                     (sf::Out<ams::bluetooth::EventType> out_type, const sf::OutPointerBuffer &out_buffer),    (out_type, out_buffer))                                         \
     AMS_SF_METHOD_INFO(C, H, 16,    Result, InitializeHid,                    (sf::OutCopyHandle out_handle, u16 version),                                              (out_handle, version))                                          \
     AMS_SF_METHOD_INFO(C, H, 19,    Result, WriteHidData,                     (ams::bluetooth::Address address, const sf::InPointerBuffer &buffer),                     (address, buffer))                                              \
@@ -70,6 +73,9 @@ namespace ams::mitm::bluetooth {
         public:
             Result InitializeBluetooth(sf::OutCopyHandle out_handle);
             Result EnableBluetooth();
+            Result DisableBluetooth();
+            Result StartInquiry(u32 services, s64 duration);
+            Result StopInquiry();
             Result GetEventInfo(sf::Out<ams::bluetooth::EventType> out_type, const sf::OutPointerBuffer &out_buffer);
             Result InitializeHid(sf::OutCopyHandle out_handle, u16 version);
             Result WriteHidData(ams::bluetooth::Address address, const sf::InPointerBuffer &buffer);

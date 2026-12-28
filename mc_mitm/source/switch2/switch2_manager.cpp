@@ -42,7 +42,8 @@ namespace ams::switch2 {
         constexpr u8     InvalidClientIf      = 0xff;
         constexpr u16    AttMtu               = 0x200;
         constexpr s64    TickIntervalMs       = 50;
-        constexpr s64    ScanLingerMs         = 15'000;  /* keep looking for a while after the console's own search ends */
+        constexpr s64    ScanLingerMs         = 4'000;   /* bridges the gaps between the console's own searches */
+        constexpr s64    ScanEventGraceMs     = 10'000;
         constexpr s64    RegisterTimeoutMs    = 3'000;
         constexpr s64    ConnectTimeoutMs     = 12'000;
         constexpr s64    DiscoveryTimeoutMs   = 12'000;
@@ -161,8 +162,37 @@ namespace ams::switch2 {
             return g_system_client_count;
         }
 
-        /* Address we're connecting to, so the connection can be recognised whichever client it's made with. */
-        constinit std::atomic<u64> g_connecting_address = 0;
+        /* Addresses of our controllers, so their links can be recognised whichever client they're reported to. */
+        /* They're kept after a disconnect, because related events can still trail in. */
+        constinit std::atomic<u64> g_addresses[MaxControllers] = {};
+
+        /* Connections the system opened for itself. btm aborts (2143-0272) when it's told about any other. */
+        constexpr size_t MaxSystemConnections = 8;
+        constinit u32 g_system_conn_ids[MaxSystemConnections] = {};     /* only used on the Bluetooth thread */
+        constinit size_t g_system_conn_count = 0;
+
+        bool IsSystemConnection(u32 conn_id) {
+            for (size_t i = 0; i < g_system_conn_count; ++i) {
+                if (g_system_conn_ids[i] == conn_id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void UpdateSystemConnections(u32 conn_id, bool connected) {
+            for (size_t i = 0; i < g_system_conn_count; ++i) {
+                if (g_system_conn_ids[i] == conn_id) {
+                    if (!connected) {
+                        g_system_conn_ids[i] = g_system_conn_ids[--g_system_conn_count];
+                    }
+                    return;
+                }
+            }
+            if (connected && g_system_conn_count < MaxSystemConnections) {
+                g_system_conn_ids[g_system_conn_count++] = conn_id;
+            }
+        }
 
         /* While set, the system made the connection for us and needs to see its events too. */
         constinit std::atomic<bool> g_managed_connection = false;
@@ -171,11 +201,22 @@ namespace ams::switch2 {
         constinit std::atomic<u32> g_advertisements = 0;
         constinit std::atomic<u32> g_scan_samples = 0;
         constexpr u8 OpTypeScanSample = 0xee;
+        constexpr u8 OpTypeWithheld   = 0xef;
 
         u64 PackAddress(const bluetooth::Address &address) {
             u64 out = 0;
             std::memcpy(&out, &address, sizeof(address));
             return out;
+        }
+
+        bool IsOurAddress(const bluetooth::Address &address) {
+            const u64 packed = PackAddress(address);
+            for (const auto &ours : g_addresses) {
+                if (packed != 0 && ours == packed) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         enum class ConnectMethod : u8 { Own, Borrowed, Managed, Count };
@@ -296,6 +337,7 @@ namespace ams::switch2 {
                 bool IsConnection(u32 conn_id) const { return !this->IsIdle() && m_conn_id == conn_id && conn_id != InvalidConnId; }
                 bool IsConnecting(const bluetooth::Address &address) const { return m_step == Step::Connecting && utils::BluetoothAddressCompare(m_address, address); }
                 ConnectMethod GetMethod() const { return m_method; }
+                bool IsMadeWith(u8 client_if) const { return m_method == ConnectMethod::Managed || m_client_if == client_if; }
                 bool HasAddress(const bluetooth::Address &address) const { return !this->IsIdle() && utils::BluetoothAddressCompare(m_address, address); }
 
                 bool Connect(const bluetooth::Address &address, u16 pid, ConnectMethod method, u8 client_if) {
@@ -306,7 +348,7 @@ namespace ams::switch2 {
                     m_pid     = pid;
                     m_client_if = client_if;
                     m_method  = method;
-                    g_connecting_address = PackAddress(address);
+                    g_addresses[m_index] = PackAddress(address);
                     g_managed_connection = method == ConnectMethod::Managed;
 
                     /* 15ms, no latency, 3s supervision timeout. */
@@ -688,6 +730,7 @@ namespace ams::switch2 {
 
                 int m_register_attempts = 0;
                 bool m_logged_clients = false;
+                u32 m_withheld = 0;
                 ConnectMethod m_method = ConnectMethod::Own;
 
                 /* Ways of scanning, tried in turn until one of them finds a controller. */
@@ -761,6 +804,13 @@ namespace ams::switch2 {
                 }
 
                 void HandleEvent(const Event &event) {
+                    if (event.op_type == OpTypeWithheld) {
+                        if (m_withheld++ < 30) {
+                            log::Write("kept event type=%u for unknown conn_id=%u away from the system", static_cast<u32>(event.type), event.conn_id);
+                        }
+                        return;
+                    }
+
                     switch (event.type) {
                         case BtdrvBleEventType_ClientRegistration:
                             log::Write("GATT client registered: result=0x%x status=%u client_if=%u", event.result, event.status, event.client_if);
@@ -934,7 +984,7 @@ namespace ams::switch2 {
                 }
 
                 void StopScan() {
-                    g_scan_events_until = NowMs() + 2'000;
+                    g_scan_events_until = NowMs() + ScanEventGraceMs;
                     Result rc = ResultSuccess();
                     if (m_scan_mode == ScanMode::Managed) {
                         rc = btmInitialize();
@@ -944,6 +994,10 @@ namespace ams::switch2 {
                         }
                     } else {
                         rc = btdrvStopBleScan();
+                        if (m_scan_mode == ScanMode::Filtered) {
+                            /* Don't leave our condition behind for the system's own scans. */
+                            static_cast<void>(btdrvClearBleScanFilters());
+                        }
                     }
                     g_scanning = false;
                     log::Write("stop scan (%s): 0x%x, heard %u advertisements, %u from supported controllers", ScanModeNames[static_cast<u8>(m_scan_mode)], rc.GetValue(), g_advertisements.load(), m_scan_results);
@@ -1007,12 +1061,18 @@ namespace ams::switch2 {
                 }
 
                 void HandleConnection(const Event &event) {
-                    log::Write("connection event: result=0x%x status=%u conn_id=%u reason=0x%x", event.result, event.status, event.conn_id, event.value);
+                    log::Write("connection event: result=0x%x status=%u client_if=%u conn_id=%u reason=0x%x", event.result, event.status, event.client_if, event.conn_id, event.value);
 
                     if (event.status == 0 && event.result == 0) {
                         for (auto &controller : g_controllers) {
-                            if (controller.IsConnecting(event.address)) {
+                            if (controller.IsConnecting(event.address) && controller.IsMadeWith(event.client_if)) {
                                 controller.OnConnected(event.conn_id);
+                                return;
+                            }
+                        }
+                        for (auto &controller : g_controllers) {
+                            if (controller.HasAddress(event.address)) {
+                                /* The same link, as reported to one of the other clients. */
                                 return;
                             }
                         }
@@ -1022,7 +1082,7 @@ namespace ams::switch2 {
                     }
 
                     for (auto &controller : g_controllers) {
-                        if (controller.IsConnection(event.conn_id) || controller.IsConnecting(event.address)) {
+                        if (controller.IsConnection(event.conn_id) || (controller.IsConnecting(event.address) && controller.IsMadeWith(event.client_if))) {
                             if (controller.IsConnecting(event.address)) {
                                 g_connect_failed = true;
                             }
@@ -1061,7 +1121,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 2), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 3), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1092,6 +1152,20 @@ namespace ams::switch2 {
         void Submit(const Event &event) {
             g_queue.Push(event);
             g_wake_event.Signal();
+        }
+
+        /* Decides about events for connections that aren't ours. Returns true to keep them from the system. */
+        bool Withhold(bluetooth::BleEventType type, u32 conn_id) {
+            if (IsSystemConnection(conn_id)) {
+                return false;
+            }
+            Event event = {};
+            event.type    = type;
+            event.op_type = OpTypeWithheld;
+            event.conn_id = conn_id;
+            event.characteristic = Characteristic::Input;   /* first to be dropped if the queue fills up */
+            Submit(event);
+            return true;
         }
 
     }
@@ -1191,7 +1265,8 @@ namespace ams::switch2 {
                 return !g_managed_scan && (g_scanning || NowMs() < g_scan_events_until);
 
             case BtdrvBleEventType_ClientConnection:
-                if (!IsOurConnection(info->client_connection.conn_id) && PackAddress(info->client_connection.address) != g_connecting_address && (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if)) {
+                if (!IsOurConnection(info->client_connection.conn_id) && !IsOurAddress(info->client_connection.address) && (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if)) {
+                    UpdateSystemConnections(info->client_connection.conn_id, info->client_connection.result == 0 && info->client_connection.status == 0);
                     return false;
                 }
                 forward = g_managed_connection;
@@ -1200,16 +1275,16 @@ namespace ams::switch2 {
                 event.conn_id = info->client_connection.conn_id;
                 event.address = info->client_connection.address;
                 event.value   = info->client_connection.reason;
-                if (event.result == 0 && event.status == 0) {
+                event.client_if = info->client_connection.client_if;
+                if (event.result == 0 && event.status == 0 && !IsOurConnection(event.conn_id) && g_pending_conn_id == InvalidConnId) {
                     g_pending_conn_id = event.conn_id;
                 }
                 break;
 
             case BtdrvBleEventType_ConnectionUpdate:
                 if (!IsOurConnection(info->connection_update.conn_id)) {
-                    return false;
+                    return Withhold(type, info->connection_update.conn_id);
                 }
-                forward = g_managed_connection;
                 event.result  = info->connection_update.result;
                 event.conn_id = info->connection_update.conn_id;
                 event.value   = info->connection_update.conn_interval;
@@ -1217,9 +1292,8 @@ namespace ams::switch2 {
 
             case BtdrvBleEventType_PreferredConnectionParameters:
                 if (!IsOurConnection(info->preferred_connection_parameters.conn_id)) {
-                    return false;
+                    return Withhold(type, info->preferred_connection_parameters.conn_id);
                 }
-                forward = g_managed_connection;
                 event.conn_id = info->preferred_connection_parameters.conn_id;
                 event.value   = info->preferred_connection_parameters.max_conn_interval;
                 break;
@@ -1227,11 +1301,10 @@ namespace ams::switch2 {
             case BtdrvBleEventType_ClientNotify: {
                 const auto &notify = info->client_notify;
                 if (!IsOurConnection(notify.conn_id)) {
-                    return false;
+                    return Withhold(type, notify.conn_id);
                 }
                 event.result         = notify.result;
                 event.conn_id        = notify.conn_id;
-                forward = g_managed_connection && notify.op_type != BtdrvGattOperationType_Notification;
                 event.op_type        = notify.op_type;
                 event.characteristic = IdentifyCharacteristic(notify.char_uuid);
                 event.size           = std::min<size_t>(notify.size, sizeof(event.data));
@@ -1245,9 +1318,8 @@ namespace ams::switch2 {
 
             case BtdrvBleEventType_ClientCacheSave:
                 if (!IsOurConnection(info->client_cache_save.conn_id)) {
-                    return false;
+                    return Withhold(type, info->client_cache_save.conn_id);
                 }
-                forward = g_managed_connection;
                 event.result  = info->client_cache_save.result;
                 event.conn_id = info->client_cache_save.conn_id;
                 event.value   = info->client_cache_save.count;
@@ -1255,18 +1327,16 @@ namespace ams::switch2 {
 
             case BtdrvBleEventType_ClientCacheLoad:
                 if (!IsOurConnection(info->client_cache_load.conn_id)) {
-                    return false;
+                    return Withhold(type, info->client_cache_load.conn_id);
                 }
-                forward = g_managed_connection;
                 event.result  = info->client_cache_load.result;
                 event.conn_id = info->client_cache_load.conn_id;
                 break;
 
             case BtdrvBleEventType_ClientConfigureMtu:
                 if (!IsOurConnection(info->client_configure_mtu.conn_id)) {
-                    return false;
+                    return Withhold(type, info->client_configure_mtu.conn_id);
                 }
-                forward = g_managed_connection;
                 event.result  = info->client_configure_mtu.result;
                 event.conn_id = info->client_configure_mtu.conn_id;
                 event.value   = info->client_configure_mtu.mtu;

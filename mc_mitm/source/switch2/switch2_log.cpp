@@ -22,23 +22,26 @@ namespace ams::switch2::log {
 
     namespace {
 
-        constexpr const char LogPath[]    = "sdmc:/config/MissionControl/switch2.log";
-        constexpr const char OldLogPath[] = "sdmc:/config/MissionControl/switch2.old.log";
+        struct LogFile { const char *path, *old_path; };
+        constexpr LogFile LogFiles[] = {
+            { "sdmc:/config/MissionControl/switch2.log", "sdmc:/config/MissionControl/switch2.old.log" },
+            { "sdmc:/switch2.log",                       "sdmc:/switch2.old.log"                       },  /* if the above can't be written */
+        };
         constexpr s64 MaxLogSize = 256_KB;
 
         constinit os::SdkMutex g_lock;
 
-        Result Append(const char *data, size_t size) {
+        Result Append(const LogFile &log, const char *data, size_t size) {
             bool exists;
-            R_TRY(fs::HasFile(std::addressof(exists), LogPath));
+            R_TRY(fs::HasFile(std::addressof(exists), log.path));
             if (!exists) {
-                R_TRY(fs::CreateFile(LogPath, 0));
+                R_TRY(fs::CreateFile(log.path, 0));
             }
 
             s64 offset;
             {
                 fs::FileHandle file;
-                R_TRY(fs::OpenFile(std::addressof(file), LogPath, fs::OpenMode_Write | fs::OpenMode_AllowAppend));
+                R_TRY(fs::OpenFile(std::addressof(file), log.path, fs::OpenMode_Write | fs::OpenMode_AllowAppend));
                 ON_SCOPE_EXIT { fs::CloseFile(file); };
 
                 R_TRY(fs::GetFileSize(std::addressof(offset), file));
@@ -47,8 +50,8 @@ namespace ams::switch2::log {
 
             /* Keep one previous log so the file can't grow without limit. */
             if (offset + static_cast<s64>(size) > MaxLogSize) {
-                static_cast<void>(fs::DeleteFile(OldLogPath));
-                R_TRY(fs::RenameFile(LogPath, OldLogPath));
+                static_cast<void>(fs::DeleteFile(log.old_path));
+                R_TRY(fs::RenameFile(log.path, log.old_path));
             }
 
             R_SUCCEED();
@@ -74,7 +77,11 @@ namespace ams::switch2::log {
 
         length = std::min<int>(length, sizeof(line) - 2);
         line[length++] = '\n';
-        static_cast<void>(Append(line, length));
+        for (const auto &log : LogFiles) {
+            if (R_SUCCEEDED(Append(log, line, length))) {
+                break;
+            }
+        }
     }
 
     void WriteHex(const char *label, const void *data, size_t size) {

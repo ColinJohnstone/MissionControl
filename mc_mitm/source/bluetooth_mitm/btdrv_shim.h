@@ -30,6 +30,9 @@ Result btdrvGetHidReportEventInfoFwd(Service* srv, Handle *out_handle);
 Result btdrvInitializeBleFwd(Service* srv, Handle *out_handle);
 Result btdrvBleCommandFwd(Service* srv, u32 cmd_id);
 Result btdrvEnableBleScanFilterFwd(Service* srv, bool flag);
+Result btdrvBleScanFilterConditionFwd(Service* srv, u32 cmd_id, const void *filter, size_t size);
+Result btdrvDeleteBleScanFilterFwd(Service* srv, u8 index);
+Result btdrvSetBleScanParameterFwd(Service* srv, u16 interval, u16 window);
 
 #ifdef __cplusplus
 }

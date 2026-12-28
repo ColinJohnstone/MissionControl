@@ -20,7 +20,7 @@ namespace ams::switch2::log {
 
     void Launch();
 
-    /* Adds a line to sdmc:/switch2.log. Cheap: the file itself is written in the background. */
+    /* Adds a line to sdmc:/config/MissionControl/switch2.log. Cheap: the file itself is written in the background. */
     void Write(const char *format, ...) __attribute__((format(printf, 1, 2)));
     void WriteHex(const char *label, const void *data, std::size_t size);
 

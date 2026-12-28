@@ -77,3 +77,22 @@ Result btdrvEnableBleScanFilterFwd(Service* srv, bool flag) {
     const u8 in = flag != 0;
     return serviceMitmDispatchIn(srv, 61, in);
 }
+
+Result btdrvBleScanFilterConditionFwd(Service* srv, u32 cmd_id, const void *filter, size_t size) {
+    return serviceMitmDispatch(srv, cmd_id,
+        .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { {filter, size} }
+    );
+}
+
+Result btdrvDeleteBleScanFilterFwd(Service* srv, u8 index) {
+    return serviceMitmDispatchIn(srv, 59, index);
+}
+
+Result btdrvSetBleScanParameterFwd(Service* srv, u16 interval, u16 window) {
+    const struct {
+        u16 interval;
+        u16 window;
+    } in = { interval, window };
+    return serviceMitmDispatchIn(srv, 98, in);
+}

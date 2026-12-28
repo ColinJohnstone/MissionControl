@@ -34,7 +34,10 @@ namespace ams::switch2 {
     bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info);
     bool HandleHidEvent(bluetooth::HidEventType type, const bluetooth::HidEventInfo *info);
 
-    /* Called with the result of a BLE command issued by the system. Returns the result to give back. */
-    Result HandleSystemCall(u32 command, Result result);
+    /* Called before a BLE command from the system is carried out. Returns true if it must be answered with success instead. */
+    bool AbsorbSystemCall(u32 command, bool flag);
+
+    /* Called with the result of a BLE command from the system. Returns the result to give back. */
+    Result HandleSystemCall(u32 command, bool flag, Result result);
 
 }

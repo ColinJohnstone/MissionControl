@@ -162,16 +162,21 @@ namespace ams::mitm::bluetooth {
         R_SUCCEED();
     }
 
-    Result BtdrvMitmService::FinishBleCommand(u32 command, Result result) {
-        // Our own requests come through here as well, only those made by the system are of interest
+    // Our own requests come through here as well, only those made by the system are of interest
+    bool BtdrvMitmService::AbsorbBleCommand(u32 command, bool flag) {
+        return m_client_info.program_id == ncm::SystemProgramId::Btm && switch2::AbsorbSystemCall(command, flag);
+    }
+
+    Result BtdrvMitmService::FinishBleCommand(u32 command, bool flag, Result result) {
         if (m_client_info.program_id == ncm::SystemProgramId::Btm) {
-            R_RETURN(switch2::HandleSystemCall(command, result));
+            R_RETURN(switch2::HandleSystemCall(command, flag, result));
         }
         R_RETURN(result);
     }
 
     Result BtdrvMitmService::ForwardBleCommand(u32 command) {
-        R_RETURN(this->FinishBleCommand(command, btdrvBleCommandFwd(m_forward_service.get(), command)));
+        R_SUCCEED_IF(this->AbsorbBleCommand(command, false));
+        R_RETURN(this->FinishBleCommand(command, false, btdrvBleCommandFwd(m_forward_service.get(), command)));
     }
 
     Result BtdrvMitmService::EnableBle()           { R_RETURN(this->ForwardBleCommand(47)); }
@@ -181,7 +186,24 @@ namespace ams::mitm::bluetooth {
     Result BtdrvMitmService::ClearBleScanFilters() { R_RETURN(this->ForwardBleCommand(60)); }
 
     Result BtdrvMitmService::EnableBleScanFilter(bool enable) {
-        R_RETURN(this->FinishBleCommand(61, btdrvEnableBleScanFilterFwd(m_forward_service.get(), enable)));
+        R_SUCCEED_IF(this->AbsorbBleCommand(61, enable));
+        R_RETURN(this->FinishBleCommand(61, enable, btdrvEnableBleScanFilterFwd(m_forward_service.get(), enable)));
+    }
+
+    Result BtdrvMitmService::AddBleScanFilterCondition(const sf::InPointerBuffer &filter) {
+        R_RETURN(this->FinishBleCommand(57, false, btdrvBleScanFilterConditionFwd(m_forward_service.get(), 57, filter.GetPointer(), filter.GetSize())));
+    }
+
+    Result BtdrvMitmService::DeleteBleScanFilterCondition(const sf::InPointerBuffer &filter) {
+        R_RETURN(this->FinishBleCommand(58, false, btdrvBleScanFilterConditionFwd(m_forward_service.get(), 58, filter.GetPointer(), filter.GetSize())));
+    }
+
+    Result BtdrvMitmService::DeleteBleScanFilter(u8 index) {
+        R_RETURN(this->FinishBleCommand(59, false, btdrvDeleteBleScanFilterFwd(m_forward_service.get(), index)));
+    }
+
+    Result BtdrvMitmService::SetBleScanParameter(u16 interval, u16 window) {
+        R_RETURN(this->FinishBleCommand(98, false, btdrvSetBleScanParameterFwd(m_forward_service.get(), interval, window)));
     }
 
     Result BtdrvMitmService::GetBleManagedEventInfo(sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer) {

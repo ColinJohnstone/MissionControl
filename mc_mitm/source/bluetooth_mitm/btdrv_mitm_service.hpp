@@ -32,9 +32,13 @@
     AMS_SF_METHOD_INFO(C, H, 48,    Result, DisableBle,                       (),                                                                                       (),                     hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 55,    Result, StartBleScan,                     (),                                                                                       (),                     hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 56,    Result, StopBleScan,                      (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 57,    Result, AddBleScanFilterCondition,        (const sf::InPointerBuffer &filter),                                                      (filter),               hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 58,    Result, DeleteBleScanFilterCondition,     (const sf::InPointerBuffer &filter),                                                      (filter),               hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 59,    Result, DeleteBleScanFilter,              (u8 index),                                                                               (index),                hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 60,    Result, ClearBleScanFilters,              (),                                                                                       (),                     hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 61,    Result, EnableBleScanFilter,              (bool enable),                                                                            (enable),               hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 79,    Result, GetBleManagedEventInfo,           (sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer), (out_type, out_buffer), hos::Version_5_1_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 98,    Result, SetBleScanParameter,              (u16 interval, u16 window),                                                               (interval, window),     hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 36,    Result, RegisterHidReportEventDeprecated, (sf::OutCopyHandle out_handle),                                                           (out_handle),           hos::Version_1_0_0, hos::Version_3_0_2) \
     AMS_SF_METHOD_INFO(C, H, 37,    Result, GetHidReportEventInfoDeprecated1, (sf::Out<ams::bluetooth::HidEventType> out_type, const sf::OutPointerBuffer &out_buffer), (out_type, out_buffer), hos::Version_1_0_0, hos::Version_3_0_2) \
     AMS_SF_METHOD_INFO(C, H, 38,    Result, GetHidReportEventInfoDeprecated2, (sf::Out<ams::bluetooth::HidEventType> out_type, const sf::OutPointerBuffer &out_buffer), (out_type, out_buffer), hos::Version_4_0_0, hos::Version_6_2_0) \
@@ -79,7 +83,11 @@ namespace ams::mitm::bluetooth {
             Result DisableBle();
             Result StartBleScan();
             Result StopBleScan();
+            Result AddBleScanFilterCondition(const sf::InPointerBuffer &filter);
+            Result DeleteBleScanFilterCondition(const sf::InPointerBuffer &filter);
+            Result DeleteBleScanFilter(u8 index);
             Result ClearBleScanFilters();
+            Result SetBleScanParameter(u16 interval, u16 window);
             Result EnableBleScanFilter(bool enable);
             Result GetBleManagedEventInfo(sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer);
 
@@ -101,7 +109,8 @@ namespace ams::mitm::bluetooth {
 
         private:
             Result ForwardBleCommand(u32 command);
-            Result FinishBleCommand(u32 command, Result result);
+            Result FinishBleCommand(u32 command, bool flag, Result result);
+            bool AbsorbBleCommand(u32 command, bool flag);
     };
     static_assert(IsIBtdrvMitmInterface<BtdrvMitmService>);
 

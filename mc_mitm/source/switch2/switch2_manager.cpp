@@ -42,8 +42,9 @@ namespace ams::switch2 {
         constexpr u8     InvalidClientIf      = 0xff;
         constexpr u16    AttMtu               = 0x200;
         constexpr s64    TickIntervalMs       = 50;
-        constexpr s64    ScanLingerMs         = 4'000;   /* bridges the gaps between the console's own searches */
-        constexpr s64    ScanEventGraceMs     = 10'000;
+        constexpr s64    ScanWindowMs         = 20'000;  /* the console repeats its own search every 12 seconds or so while pairing */
+        constexpr s64    ScanLingerMs         = 4'000;   /* bridges the gaps between those searches */
+        constexpr s64    ScanEventGraceMs     = 1'000;
         constexpr s64    RegisterTimeoutMs    = 3'000;
         constexpr s64    ConnectTimeoutMs     = 12'000;
         constexpr s64    DiscoveryTimeoutMs   = 12'000;
@@ -127,8 +128,8 @@ namespace ams::switch2 {
         constinit std::atomic<bool> g_registering  = false;
         constinit std::atomic<bool> g_scanning     = false;
         constinit std::atomic<u8>   g_client_if    = InvalidClientIf;
-        constinit std::atomic<bool> g_inquiry      = false;
-        constinit std::atomic<bool> g_inquiry_seen = false;
+        constinit std::atomic<bool> g_inquiry_started = false;
+        constinit std::atomic<bool> g_inquiry_stopped = false;
 
         constexpr u32 InvalidConnId = 0xffffffff;
         constinit std::atomic<u32> g_conn_ids[MaxControllers] = { InvalidConnId, InvalidConnId, InvalidConnId, InvalidConnId };
@@ -141,6 +142,7 @@ namespace ams::switch2 {
 
         constinit std::atomic<u32> g_connect_timeouts = 0;
         constinit std::atomic<bool> g_connect_failed = false;
+        constinit std::atomic<bool> g_extend_scan = false;
 
         /* The system registers its own GATT clients at boot, which can use up every slot there is. We note them so one can be borrowed. */
         constexpr size_t MaxSystemClients = 8;
@@ -185,7 +187,12 @@ namespace ams::switch2 {
 
         /* Set once we've used Bluetooth LE. From then on the system only gets LE events that are certainly its own. */
         constinit std::atomic<bool> g_isolated = false;
+
+        /* There's only one BLE scanner and the system uses it too. Its wishes are noted here, so the scanner can be handed back as expected. */
         constinit std::atomic<bool> g_system_scanning = false;
+        constinit std::atomic<int>  g_system_filter   = -1;     /* -1 until the system has set it */
+        constinit std::atomic<bool> g_used_scanner    = false;
+        constinit std::atomic<int>  g_own_filter_events = 0;
 
         bool IsSystemConnection(u32 conn_id) {
             for (size_t i = 0; i < g_system_conn_count; ++i) {
@@ -209,10 +216,6 @@ namespace ams::switch2 {
                 g_system_conn_ids[g_system_conn_count++] = conn_id;
             }
         }
-
-        /* While set, the system made the connection for us and needs to see its events too. */
-        constinit std::atomic<bool> g_managed_connection = false;
-        constinit std::atomic<bool> g_managed_scan = false;
 
         constinit std::atomic<u32> g_advertisements = 0;
         constinit std::atomic<u32> g_scan_samples = 0;
@@ -238,8 +241,8 @@ namespace ams::switch2 {
             return false;
         }
 
-        enum class ConnectMethod : u8 { Own, Borrowed, Managed, Count };
-        constexpr const char *ConnectMethodNames[] = { "own client", "borrowed client", "system" };
+        enum class ConnectMethod : u8 { Own, Borrowed };
+        constexpr const char *ConnectMethodNames[] = { "own client", "borrowed client" };
 
         bool IsOurConnection(u32 conn_id) {
             if (conn_id != InvalidConnId && g_pending_conn_id == conn_id) {
@@ -356,7 +359,7 @@ namespace ams::switch2 {
                 bool IsConnection(u32 conn_id) const { return !this->IsIdle() && m_conn_id == conn_id && conn_id != InvalidConnId; }
                 bool IsConnecting(const bluetooth::Address &address) const { return m_step == Step::Connecting && utils::BluetoothAddressCompare(m_address, address); }
                 ConnectMethod GetMethod() const { return m_method; }
-                bool IsMadeWith(u8 client_if) const { return m_method == ConnectMethod::Managed || m_client_if == client_if; }
+                bool IsMadeWith(u8 client_if) const { return m_client_if == client_if; }
                 bool HasAddress(const bluetooth::Address &address) const { return !this->IsIdle() && utils::BluetoothAddressCompare(m_address, address); }
 
                 bool Connect(const bluetooth::Address &address, u16 pid, ConnectMethod method, u8 client_if) {
@@ -369,23 +372,12 @@ namespace ams::switch2 {
                     m_method  = method;
                     g_addresses[m_index] = PackAddress(address);
                     g_isolated = true;
-                    g_managed_connection = method == ConnectMethod::Managed;
 
                     /* 15ms, no latency, 3s supervision timeout. */
                     const BtdrvBleConnectionParameter param = { .min_conn_interval = 12, .max_conn_interval = 12, .min_ce_length = 0, .max_ce_length = 0, .slave_latency = 0, .supervision_tout = 300 };
                     const Result param_result = btdrvSetBleConnectionParameter(address, &param, true);
 
-                    Result rc = ResultSuccess();
-                    if (method == ConnectMethod::Managed) {
-                        /* Only hold a btm session for as long as it's needed, there are very few of them. */
-                        rc = btmInitialize();
-                        if (R_SUCCEEDED(rc)) {
-                            rc = btmBleConnect(address);
-                            btmExit();
-                        }
-                    } else {
-                        rc = btdrvConnectGattServer(client_if, address, true, 0);
-                    }
+                    const Result rc = btdrvConnectGattServer(client_if, address, true, 0);
                     log::Write("[%zu] connecting to %s using %s (client_if=%u): params=0x%x connect=0x%x", m_index, GetProductName(pid), ConnectMethodNames[static_cast<u8>(method)], client_if, param_result.GetValue(), rc.GetValue());
                     if (R_FAILED(rc)) {
                         return false;
@@ -606,6 +598,7 @@ namespace ams::switch2 {
                     if (m_step == Step::Connecting) {
                         ++g_connect_timeouts;
                         g_connect_failed = true;
+                        g_extend_scan = true;
                         this->Abort("connection timed out");
                     } else if (m_attempts < StepAttempts) {
                         log::Write("[%zu] %s: no answer, retrying", m_index, StepNames[static_cast<u8>(m_step)]);
@@ -777,6 +770,7 @@ namespace ams::switch2 {
                         return;
                     }
                     m_attached = true;
+                    g_extend_scan = true;
                 }
 
                 void UpdateState(const InputReport &report) {
@@ -841,31 +835,28 @@ namespace ams::switch2 {
                         case 48: return "DisableBle";
                         case 55: return "StartBleScan";
                         case 56: return "StopBleScan";
+                        case 57: return "AddBleScanFilterCondition";
+                        case 58: return "DeleteBleScanFilterCondition";
+                        case 59: return "DeleteBleScanFilter";
                         case 60: return "ClearBleScanFilters";
+                        case 98: return "SetBleScanParameter";
                         case 61: return "EnableBleScanFilter";
                         default: return "?";
                     }
                 }
-                ConnectMethod m_method = ConnectMethod::Own;
-
-                /* Ways of scanning, tried in turn until one of them finds a controller. */
-                enum class ScanMode : u8 { Unfiltered, Filtered, Managed, Count };
-                static constexpr const char *ScanModeNames[] = { "unfiltered", "filtered", "system" };
-                static constexpr s64 ScanModeDurationMs = 8'000;
-                ScanMode m_scan_mode = ScanMode::Unfiltered;
-                bool m_scan_mode_works = false;
-                s64 m_scan_mode_until = 0;
-                size_t m_scan_product = 0;
+                bool m_prefer_borrowed = false;
 
             public:
                 void Tick() {
                     const s64 now = NowMs();
 
-                    if (g_inquiry_seen.exchange(false)) {
-                        log::Write("console started searching for controllers");
+                    /* Only search while the console does. Searching takes radio time away from connected controllers. */
+                    if (g_inquiry_stopped.exchange(false)) {
+                        m_scan_until = std::min(m_scan_until, now + ScanLingerMs);
                     }
-                    if (g_inquiry) {
-                        m_scan_until = now + ScanLingerMs;
+                    if (g_inquiry_started.exchange(false)) {
+                        log::Write("console started searching for controllers");
+                        m_scan_until = now + ScanWindowMs;
                     }
 
                     for (auto &controller : g_controllers) {
@@ -874,8 +865,13 @@ namespace ams::switch2 {
                         controller.RequestPowerInfo(now);
                     }
 
+                    if (g_extend_scan.exchange(false)) {
+                        /* Leave time to pair another one. */
+                        m_scan_until = std::max(m_scan_until, now + ScanWindowMs);
+                    }
+
                     if (g_connect_failed.exchange(false)) {
-                        this->NextMethod();
+                        m_prefer_borrowed = !m_prefer_borrowed;
                     }
 
                     if (const u32 dropped = g_queue.TakeDropped(); dropped > 0) {
@@ -909,13 +905,9 @@ namespace ams::switch2 {
                         }
                     }
 
-                    if (g_scanning && (!want_scan || (!m_scan_mode_works && now >= m_scan_mode_until))) {
+                    if (g_scanning && !want_scan) {
                         this->StopScan();
-                        if (want_scan) {
-                            this->NextScanMode();
-                        }
-                    }
-                    if (want_scan && !g_scanning && !g_registering && now >= m_scan_retry_after) {
+                    } else if (want_scan && !g_scanning && !g_registering && now >= m_scan_retry_after) {
                         this->StartScan(now);
                     }
                 }
@@ -929,11 +921,11 @@ namespace ams::switch2 {
                     }
 
                     if (event.op_type >= OpTypeCoreEvent) {
-                        if (m_traced++ < 400) {
+                        if (m_traced++ < 2000) {
                             switch (event.op_type) {
                                 case OpTypeCoreEvent:  log::Write("system core event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
                                 case OpTypeHidEvent:   log::Write("system hid event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
-                                case OpTypeSystemCall: log::Write("system called %s: 0x%x%s", GetSystemCallName(event.value), event.result, event.status ? ", reported as success" : ""); break;
+                                case OpTypeSystemCall: log::Write("system called %s: 0x%x%s", GetSystemCallName(event.value), event.result, event.status ? ", handled by us" : ""); break;
                                 default: break;
                             }
                         }
@@ -1037,98 +1029,71 @@ namespace ams::switch2 {
                     }
                 }
 
-                void NextScanMode() {
-                    if (m_scan_mode == ScanMode::Managed) {
-                        m_scan_product = (m_scan_product + 1) % 3;
-                    }
-                    m_scan_mode = static_cast<ScanMode>((static_cast<u8>(m_scan_mode) + 1) % static_cast<u8>(ScanMode::Count));
-                }
-
+                /* From setting g_scanning until clearing it, the system's own scan requests are only noted, not carried out. */
                 void StartScan(s64 now) {
                     m_scan_results   = 0;
                     g_advertisements = 0;
                     g_scan_samples   = 0;
-                    g_managed_scan   = m_scan_mode == ScanMode::Managed;
+                    g_used_scanner   = true;
                     g_scanning       = true;
-                    m_scan_mode_until = now + ScanModeDurationMs;
 
-                    Result setup = ResultSuccess(), rc = ResultSuccess();
-                    switch (m_scan_mode) {
-                        case ScanMode::Unfiltered:
-                            setup = btdrvEnableBleScanFilter(false);
-                            rc = btdrvStartBleScan();
-                            break;
-
-                        case ScanMode::Filtered: {
-                            static constexpr u8 Pattern[] = { 0x53, 0x05, 0x01, 0x00, 0x03, 0x7e, 0x05 };
-                            BtdrvBleAdvertiseFilter filter = {};
-                            filter.adv.type  = 0xff;
-                            filter.adv.size  = sizeof(Pattern);
-                            filter.mask_size = sizeof(Pattern);
-                            std::memcpy(filter.adv.data, Pattern, sizeof(Pattern));
-                            std::memset(filter.mask, 0xff, sizeof(Pattern));
-                            static_cast<void>(btdrvClearBleScanFilters());
-                            setup = btdrvAddBleScanFilterCondition(&filter);
-                            static_cast<void>(btdrvEnableBleScanFilter(true));
-                            rc = btdrvStartBleScan();
-                            break;
+                    const bool shared = g_system_scanning;
+                    if (shared) {
+                        static_cast<void>(btdrvStopBleScan());
+                    }
+                    const Result filter_result = EnableFilter(false);
+                    Result rc = btdrvStartBleScan();
+                    Result stop_result = ResultSuccess();
+                    if (R_FAILED(rc) && !shared) {
+                        /* Most likely a scan is running that we don't know about. If so, take note so it's started again afterwards. */
+                        const Result first_result = rc;
+                        stop_result = btdrvStopBleScan();
+                        rc = btdrvStartBleScan();
+                        log::Write("scanner busy (0x%x), stopped it: 0x%x", first_result.GetValue(), stop_result.GetValue());
+                        if (R_SUCCEEDED(rc)) {
+                            g_system_scanning = true;
                         }
-
-                        case ScanMode::Managed: {
-                            static constexpr u16 Products[] = { ProductIdProController2, ProductIdJoyCon2Left, ProductIdJoyCon2Right };
-                            const BtdrvBleAdvertisePacketParameter param = { .company_id = 0x0553, .pattern_data = { 0x01, 0x00, 0x03, 0x7e, 0x05, static_cast<u8>(Products[m_scan_product]) } };
-                            setup = btmInitialize();
-                            if (R_SUCCEEDED(setup)) {
-                                rc = btmStartBleScanForGeneral(param);
-                                btmExit();
-                            }
-                            break;
-                        }
-
-                        default:
-                            break;
                     }
 
-                    log::Write("start scan (%s): setup=0x%x scan=0x%x", ScanModeNames[static_cast<u8>(m_scan_mode)], setup.GetValue(), rc.GetValue());
+                    log::Write("start scan: filter=0x%x scan=0x%x, system was scanning=%d filter=%d", filter_result.GetValue(), rc.GetValue(), shared, g_system_filter.load());
                     if (R_FAILED(rc)) {
+                        this->ReturnScanner();
                         g_scanning = false;
                         m_scan_retry_after = now + 1'000;
-                        if (!m_scan_mode_works) {
-                            this->NextScanMode();
-                        }
                     }
                 }
 
                 void StopScan() {
                     g_scan_events_until = NowMs() + ScanEventGraceMs;
-                    Result rc = ResultSuccess();
-                    if (m_scan_mode == ScanMode::Managed) {
-                        rc = btmInitialize();
-                        if (R_SUCCEEDED(rc)) {
-                            rc = btmStopBleScanForGeneral();
-                            btmExit();
-                        }
-                    } else {
-                        rc = btdrvStopBleScan();
-                        if (m_scan_mode == ScanMode::Filtered) {
-                            /* Don't leave our condition behind for the system's own scans. */
-                            static_cast<void>(btdrvClearBleScanFilters());
-                        }
-                    }
+                    const Result rc = btdrvStopBleScan();
+                    this->ReturnScanner();
                     g_scanning = false;
-                    log::Write("stop scan (%s): 0x%x, heard %u advertisements, %u from supported controllers", ScanModeNames[static_cast<u8>(m_scan_mode)], rc.GetValue(), g_advertisements.load(), m_scan_results);
+                    log::Write("stop scan: 0x%x, heard %u advertisements, %u from supported controllers", rc.GetValue(), g_advertisements.load(), m_scan_results);
                 }
 
-                static u8 GetClient(ConnectMethod method, size_t slot) {
-                    switch (method) {
-                        case ConnectMethod::Own:      return g_client_if;
-                        case ConnectMethod::Borrowed: return GetBorrowedClient(slot);
-                        default:                      return InvalidClientIf;
+                static Result EnableFilter(bool enable) {
+                    ++g_own_filter_events;
+                    const Result rc = btdrvEnableBleScanFilter(enable);
+                    if (R_FAILED(rc)) {
+                        --g_own_filter_events;
+                    }
+                    return rc;
+                }
+
+                /* Puts the scanner back into the state the system believes it's in. */
+                void ReturnScanner() {
+                    const int filter = g_system_filter;
+                    const Result filter_result = filter >= 0 ? EnableFilter(filter != 0) : Result(ResultSuccess());
+                    if (g_system_scanning) {
+                        const Result rc = btdrvStartBleScan();
+                        log::Write("resumed the system's scan: filter=0x%x scan=0x%x", filter_result.GetValue(), rc.GetValue());
                     }
                 }
 
-                void NextMethod() {
-                    m_method = static_cast<ConnectMethod>((static_cast<u8>(m_method) + 1) % static_cast<u8>(ConnectMethod::Count));
+                /* Every controller gets a client of its own if possible, as the system does. */
+                static u8 GetSharedClient(size_t slot) {
+                    const size_t count = GetSystemClientCount();
+                    return count > 0 ? GetBorrowedClient(slot % count) : InvalidClientIf;
                 }
 
                 void HandleScanResult(const Event &event) {
@@ -1141,7 +1106,6 @@ namespace ams::switch2 {
                     if (m_scan_results++ < 5) {
                         log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : "looking for another console (hold its sync button)");
                     }
-                    m_scan_mode_works = true;
                     if (!g_scanning || !pairing || !CanConnect()) {
                         return;
                     }
@@ -1162,17 +1126,21 @@ namespace ams::switch2 {
                     this->StopScan();
                     m_scan_retry_after = NowMs() + 500;
 
-                    /* Skip methods that have nothing to connect with. */
-                    while (m_method != ConnectMethod::Managed && GetClient(m_method, slot) == InvalidClientIf) {
-                        this->NextMethod();
+                    const u8 own = g_client_if, borrowed = GetSharedClient(slot);
+                    const bool use_borrowed = own == InvalidClientIf || (m_prefer_borrowed && borrowed != InvalidClientIf);
+                    const u8 client_if = use_borrowed ? borrowed : own;
+                    if (client_if == InvalidClientIf) {
+                        log::Write("no GATT client to connect with");
+                        return;
                     }
-                    if (!g_controllers[slot].Connect(event.address, event.value, m_method, GetClient(m_method, slot))) {
-                        if (m_method == ConnectMethod::Own) {
+
+                    if (!g_controllers[slot].Connect(event.address, event.value, use_borrowed ? ConnectMethod::Borrowed : ConnectMethod::Own, client_if)) {
+                        if (!use_borrowed) {
                             /* The registration doesn't survive the radio being turned off, for example by sleep mode. */
                             g_client_if = InvalidClientIf;
                             m_register_attempts = 0;
                         }
-                        this->NextMethod();
+                        m_prefer_borrowed = !m_prefer_borrowed;
                     }
                 }
 
@@ -1238,7 +1206,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 5), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 6), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1342,10 +1310,11 @@ namespace ams::switch2 {
         if (!g_launched) {
             return;
         }
-        if (started && !g_inquiry) {
-            g_inquiry_seen = true;
+        if (started) {
+            g_inquiry_started = true;
+        } else {
+            g_inquiry_stopped = true;
         }
-        g_inquiry = started;
         g_wake_event.Signal();
     }
 
@@ -1357,9 +1326,6 @@ namespace ams::switch2 {
             }
             return false;
         }
-
-        /* Whether the system gets to see the event as well. */
-        bool forward = false;
 
         Event event = {};
         event.type = type;
@@ -1382,10 +1348,9 @@ namespace ams::switch2 {
                 break;
 
             case BtdrvBleEventType_ScanResult: {
-                /* The system only gets these if it's scanning itself. */
-                forward = g_managed_scan || g_system_scanning;
                 if (!g_scanning) {
-                    return !forward && (g_isolated || NowMs() < g_scan_events_until);
+                    /* The system only gets these if it's scanning itself. */
+                    return g_used_scanner && (!g_system_scanning || (info->scan_result.status != 2 && NowMs() < g_scan_events_until));
                 }
                 ++g_advertisements;
                 const auto &scan = info->scan_result;
@@ -1411,13 +1376,18 @@ namespace ams::switch2 {
                         }
                         Submit(event);
                     }
-                    return !forward;
+                    return true;
                 }
                 break;
             }
 
             case BtdrvBleEventType_ScanFilter:
-                return !g_managed_scan && !g_system_scanning && (g_isolated || g_scanning || NowMs() < g_scan_events_until);
+                /* Every time we switch filtering on or off gives one of these, anything else is an answer to the system. */
+                if ((info->scan_filter.action == BtdrvBleScanFilterAction_Enable || info->scan_filter.action == BtdrvBleScanFilterAction_Disable) && g_own_filter_events > 0) {
+                    --g_own_filter_events;
+                    return true;
+                }
+                return false;
 
             case BtdrvBleEventType_ClientConnection:
                 if (!IsOurConnection(info->client_connection.conn_id) && !IsOurAddress(info->client_connection.address) && (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if)) {
@@ -1429,7 +1399,6 @@ namespace ams::switch2 {
                     UpdateSystemConnections(info->client_connection.conn_id, connected);
                     return false;
                 }
-                forward = g_managed_connection;
                 event.result  = info->client_connection.result;
                 event.status  = info->client_connection.status;
                 event.conn_id = info->client_connection.conn_id;
@@ -1511,7 +1480,7 @@ namespace ams::switch2 {
         }
 
         Submit(event);
-        return !forward;
+        return true;
     }
 
     bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info) {
@@ -1545,28 +1514,48 @@ namespace ams::switch2 {
         return ours;
     }
 
-    Result HandleSystemCall(u32 command, Result result) {
-        if (!g_launched) {
-            return result;
+    namespace {
+
+        constexpr bool IsScanCommand(u32 command) {
+            return (command >= 55 && command <= 61) || command == 98;
         }
 
-        /* btm treats a failed scan request as fatal, but our own use of the radio can make one fail. */
-        const bool is_scan_call = command == 55 || command == 56 || command == 60 || command == 61;
-        const bool mask = is_scan_call && g_isolated && R_FAILED(result);
-        if (command == 55 && R_SUCCEEDED(result)) {
-            g_system_scanning = true;
-        } else if (command == 56 || command == 48) {
-            g_system_scanning = false;
-            if (R_SUCCEEDED(result)) {
-                /* That ended our own scan as well, so let it be started again. */
-                g_scanning = false;
+        void NoteSystemCall(u32 command, bool flag) {
+            switch (command) {
+                case 48: g_system_scanning = false;             break;  /* DisableBle */
+                case 55: g_system_scanning = true;              break;
+                case 56: g_system_scanning = false;             break;
+                case 61: g_system_filter   = flag ? 1 : 0;      break;
+                default: break;
             }
         }
-        Trace(OpTypeSystemCall, command, 0, result.GetValue(), mask);
+
+    }
+
+    bool AbsorbSystemCall(u32 command, bool flag) {
+        /* While we're scanning, the system's scan is put off until we're done. Changes to its list of filters can go ahead. */
+        if (!g_launched || !g_scanning || (command != 55 && command != 56 && command != 61)) {
+            return false;
+        }
+        NoteSystemCall(command, flag);
+        Trace(OpTypeSystemCall, command, 0, 0, true);
+        return true;
+    }
+
+    Result HandleSystemCall(u32 command, bool flag, Result result) {
+        /* btm treats a failed scan request as fatal. Once we've used the scanner, a failure may well be our doing. */
+        const bool mask = R_FAILED(result) && g_used_scanner && IsScanCommand(command);
+        if (R_SUCCEEDED(result) || mask) {
+            NoteSystemCall(command, flag);
+        }
+        if (g_launched) {
+            Trace(OpTypeSystemCall, command, 0, result.GetValue(), mask);
+        }
         if (mask) {
             return ResultSuccess();
         }
         return result;
     }
+
 
 }

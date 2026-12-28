@@ -24,8 +24,8 @@ namespace ams::switch2::log {
 
         struct LogFile { const char *path, *old_path; };
         constexpr LogFile LogFiles[] = {
-            { "sdmc:/switch2.log",                       "sdmc:/switch2.old.log"                       },
-            { "sdmc:/config/MissionControl/switch2.log", "sdmc:/config/MissionControl/switch2.old.log" },  /* if the above can't be written */
+            { "sdmc:/config/MissionControl/switch2.log", "sdmc:/config/MissionControl/switch2.old.log" },
+            { "sdmc:/switch2.log",                       "sdmc:/switch2.old.log"                       },  /* if the above can't be written */
         };
         constexpr s64 MaxLogSize = 256_KB;
 

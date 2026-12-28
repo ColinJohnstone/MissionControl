@@ -108,6 +108,18 @@ namespace ams::switch2 {
         };
 
         constinit EventQueue g_queue;
+
+        /* Input reports bypass the queue. Only the newest one matters, playing back old ones just adds delay. */
+        struct InputSlot {
+            os::SdkMutex lock;
+            u32 conn_id = 0xffffffff;
+            bool fresh = false;
+            u16 size = 0;
+            u8 data[0x40] = {};
+            u32 received = 0, replaced = 0;
+            s64 last_ms = 0, max_gap_ms = 0;
+        };
+        constinit InputSlot g_inputs[MaxControllers];
         os::Event g_wake_event(os::EventClearMode_AutoClear);
 
         /* State shared with the Bluetooth thread, used to decide which events belong to us. */
@@ -171,6 +183,10 @@ namespace ams::switch2 {
         constinit u32 g_system_conn_ids[MaxSystemConnections] = {};     /* only used on the Bluetooth thread */
         constinit size_t g_system_conn_count = 0;
 
+        /* Set once we've used Bluetooth LE. From then on the system only gets LE events that are certainly its own. */
+        constinit std::atomic<bool> g_isolated = false;
+        constinit std::atomic<bool> g_system_scanning = false;
+
         bool IsSystemConnection(u32 conn_id) {
             for (size_t i = 0; i < g_system_conn_count; ++i) {
                 if (g_system_conn_ids[i] == conn_id) {
@@ -202,6 +218,9 @@ namespace ams::switch2 {
         constinit std::atomic<u32> g_scan_samples = 0;
         constexpr u8 OpTypeScanSample = 0xee;
         constexpr u8 OpTypeWithheld   = 0xef;
+        constexpr u8 OpTypeCoreEvent  = 0xf0;
+        constexpr u8 OpTypeHidEvent   = 0xf1;
+        constexpr u8 OpTypeSystemCall = 0xf2;
 
         u64 PackAddress(const bluetooth::Address &address) {
             u64 out = 0;
@@ -349,6 +368,7 @@ namespace ams::switch2 {
                     m_client_if = client_if;
                     m_method  = method;
                     g_addresses[m_index] = PackAddress(address);
+                    g_isolated = true;
                     g_managed_connection = method == ConnectMethod::Managed;
 
                     /* 15ms, no latency, 3s supervision timeout. */
@@ -377,6 +397,14 @@ namespace ams::switch2 {
 
                 void OnConnected(u32 conn_id) {
                     m_conn_id = conn_id;
+                    {
+                        InputSlot &slot = g_inputs[m_index];
+                        std::scoped_lock lk(slot.lock);
+                        slot.conn_id  = conn_id;
+                        slot.fresh    = false;
+                        slot.received = slot.replaced = 0;
+                        slot.last_ms  = slot.max_gap_ms = 0;
+                    }
                     g_conn_ids[m_index] = conn_id;
                     g_pending_conn_id = InvalidConnId;
                     g_connect_timeouts = 0;
@@ -394,6 +422,11 @@ namespace ams::switch2 {
                         const Result rc = hiddbgDetachHdlsVirtualDevice(m_handle);
                         log::Write("[%zu] detach virtual controller: 0x%x", m_index, rc.GetValue());
                         m_attached = false;
+                    }
+                    {
+                        std::scoped_lock lk(g_inputs[m_index].lock);
+                        g_inputs[m_index].conn_id = InvalidConnId;
+                        g_inputs[m_index].fresh   = false;
                     }
                     g_conn_ids[m_index] = InvalidConnId;
                     m_conn_id = InvalidConnId;
@@ -456,6 +489,44 @@ namespace ams::switch2 {
                         this->HandleMemory(address, memory, memory_size);
                     }
                     this->Advance();
+                }
+
+                /* Called often; does nothing unless a new report has arrived. */
+                void PollInput() {
+                    u8 data[sizeof(InputSlot::data)];
+                    size_t size;
+                    {
+                        InputSlot &slot = g_inputs[m_index];
+                        std::scoped_lock lk(slot.lock);
+                        if (!slot.fresh) {
+                            return;
+                        }
+                        slot.fresh = false;
+                        size = slot.size;
+                        std::memcpy(data, slot.data, size);
+                    }
+                    this->OnInput(data, size);
+                }
+
+                void LogStatistics(s64 now) {
+                    if (m_step != Step::Running || now < m_next_statistics) {
+                        return;
+                    }
+                    InputSlot &slot = g_inputs[m_index];
+                    u32 received, replaced; s64 gap, silence;
+                    {
+                        std::scoped_lock lk(slot.lock);
+                        received = std::exchange(slot.received, 0);
+                        replaced = std::exchange(slot.replaced, 0);
+                        gap      = std::exchange(slot.max_gap_ms, 0);
+                        silence  = now - slot.last_ms;
+                    }
+                    /* Often at first, then just enough to see what happened before a problem. */
+                    const bool unusual = received == 0 || gap > 200;
+                    if (m_statistics_count++ < 5 || unusual || m_statistics_count % 5 == 0) {
+                        log::Write("[%zu] last 2s: %u reports, %u skipped, longest gap %lldms, last one %lldms ago", m_index, received, replaced, static_cast<long long>(gap), static_cast<long long>(silence));
+                    }
+                    m_next_statistics = now + 2'000;
                 }
 
                 void OnInput(const u8 *data, size_t size) {
@@ -525,6 +596,8 @@ namespace ams::switch2 {
 
             private:
                 u32 m_logged_presses = 0;
+                u32 m_statistics_count = 0;
+                s64 m_next_statistics = 0;
 
                 bool IsSubscribeStep() const {
                     return m_step == Step::SubscribeResponse || m_step == Step::SubscribeExtResponse || m_step == Step::SubscribeInput;
@@ -730,7 +803,19 @@ namespace ams::switch2 {
 
                 int m_register_attempts = 0;
                 bool m_logged_clients = false;
-                u32 m_withheld = 0;
+                u32 m_withheld = 0, m_traced = 0;
+
+                static const char *GetSystemCallName(u32 command) {
+                    switch (command) {
+                        case 47: return "EnableBle";
+                        case 48: return "DisableBle";
+                        case 55: return "StartBleScan";
+                        case 56: return "StopBleScan";
+                        case 60: return "ClearBleScanFilters";
+                        case 61: return "EnableBleScanFilter";
+                        default: return "?";
+                    }
+                }
                 ConnectMethod m_method = ConnectMethod::Own;
 
                 /* Ways of scanning, tried in turn until one of them finds a controller. */
@@ -755,6 +840,7 @@ namespace ams::switch2 {
 
                     for (auto &controller : g_controllers) {
                         controller.Tick(now);
+                        controller.LogStatistics(now);
                     }
 
                     if (g_connect_failed.exchange(false)) {
@@ -807,6 +893,18 @@ namespace ams::switch2 {
                     if (event.op_type == OpTypeWithheld) {
                         if (m_withheld++ < 30) {
                             log::Write("kept event type=%u for unknown conn_id=%u away from the system", static_cast<u32>(event.type), event.conn_id);
+                        }
+                        return;
+                    }
+
+                    if (event.op_type >= OpTypeCoreEvent) {
+                        if (m_traced++ < 400) {
+                            switch (event.op_type) {
+                                case OpTypeCoreEvent:  log::Write("system core event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
+                                case OpTypeHidEvent:   log::Write("system hid event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
+                                case OpTypeSystemCall: log::Write("system called %s: 0x%x%s", GetSystemCallName(event.value), event.result, event.status ? ", reported as success" : ""); break;
+                                default: break;
+                            }
                         }
                         return;
                     }
@@ -868,19 +966,6 @@ namespace ams::switch2 {
                 void LogClients() {
                     m_logged_clients = true;
                     log::Write("system GATT clients: %zu, last ones: %u %u %u %u", GetSystemClientCount(), GetBorrowedClient(0), GetBorrowedClient(1), GetBorrowedClient(2), GetBorrowedClient(3));
-
-                    Result rc = btmInitialize();
-                    if (R_SUCCEEDED(rc)) {
-                        BtmGattClientConditionList list = {};
-                        rc = btmBleGetGattClientConditionList(&list);
-                        btmExit();
-                        if (R_SUCCEEDED(rc)) {
-                            log::WriteHex("GATT client conditions", &list, sizeof(list));
-                        }
-                    }
-                    if (R_FAILED(rc)) {
-                        log::Write("couldn't query btm: 0x%x", rc.GetValue());
-                    }
                 }
 
                 void Register(s64 now) {
@@ -1096,9 +1181,7 @@ namespace ams::switch2 {
                     switch (event.op_type) {
                         case BtdrvGattOperationType_Notification:
                         case BtdrvGattOperationType_Indication:
-                            if (event.characteristic == Characteristic::Input) {
-                                controller->OnInput(event.data, event.size);
-                            } else if (event.characteristic == Characteristic::Response) {
+                            if (event.characteristic == Characteristic::Response) {
                                 controller->OnResponse(event.data, event.size);
                             }
                             break;
@@ -1121,7 +1204,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 3), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 4), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1130,6 +1213,9 @@ namespace ams::switch2 {
             static constinit Event s_event = {};
             for (;;) {
                 g_wake_event.TimedWait(TimeSpan::FromMilliSeconds(TickIntervalMs));
+                for (auto &controller : g_controllers) {
+                    controller.PollInput();
+                }
                 while (g_queue.Pop(&s_event)) {
                     g_manager.HandleEvent(s_event);
                 }
@@ -1152,6 +1238,39 @@ namespace ams::switch2 {
         void Submit(const Event &event) {
             g_queue.Push(event);
             g_wake_event.Signal();
+        }
+
+        void StoreInput(u32 conn_id, const u8 *data, size_t size) {
+            for (auto &slot : g_inputs) {
+                std::scoped_lock lk(slot.lock);
+                if (slot.conn_id != conn_id) {
+                    continue;
+                }
+                const s64 now = NowMs();
+                if (slot.last_ms != 0) {
+                    slot.max_gap_ms = std::max(slot.max_gap_ms, now - slot.last_ms);
+                }
+                slot.last_ms = now;
+                ++slot.received;
+                slot.replaced += slot.fresh;
+                slot.size  = std::min(size, sizeof(slot.data));
+                slot.fresh = true;
+                std::memcpy(slot.data, data, slot.size);
+                break;
+            }
+            g_wake_event.Signal();
+        }
+
+        /* Records something the system did or was about to be told, without holding up the Bluetooth thread. */
+        void Trace(u8 op_type, u32 type, u32 id, u32 value, bool flag) {
+            Event event = {};
+            event.value   = type;
+            event.op_type = op_type;
+            event.conn_id = id;
+            event.result  = value;
+            event.status  = flag;
+            event.characteristic = Characteristic::Input;
+            Submit(event);
         }
 
         /* Decides about events for connections that aren't ours. Returns true to keep them from the system. */
@@ -1181,6 +1300,7 @@ namespace ams::switch2 {
         }
         os::SetThreadNamePointer(&g_thread, "mc::Switch2Thread");
         os::StartThread(&g_thread);
+        log::Launch();
         g_launched = true;
     }
 
@@ -1228,11 +1348,12 @@ namespace ams::switch2 {
                 break;
 
             case BtdrvBleEventType_ScanResult: {
+                /* The system only gets these if it's scanning itself. */
+                forward = g_managed_scan || g_system_scanning;
                 if (!g_scanning) {
-                    return !g_managed_scan && NowMs() < g_scan_events_until;
+                    return !forward && (g_isolated || NowMs() < g_scan_events_until);
                 }
                 ++g_advertisements;
-                forward = g_managed_scan;
                 const auto &scan = info->scan_result;
                 bool found = false;
                 for (size_t i = 0; i < std::min<size_t>(scan.count, util::size(scan.ad_list)) && !found; ++i) {
@@ -1262,11 +1383,16 @@ namespace ams::switch2 {
             }
 
             case BtdrvBleEventType_ScanFilter:
-                return !g_managed_scan && (g_scanning || NowMs() < g_scan_events_until);
+                return !g_managed_scan && !g_system_scanning && (g_isolated || g_scanning || NowMs() < g_scan_events_until);
 
             case BtdrvBleEventType_ClientConnection:
                 if (!IsOurConnection(info->client_connection.conn_id) && !IsOurAddress(info->client_connection.address) && (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if)) {
-                    UpdateSystemConnections(info->client_connection.conn_id, info->client_connection.result == 0 && info->client_connection.status == 0);
+                    const bool connected = info->client_connection.result == 0 && info->client_connection.status == 0;
+                    /* A disconnect for something the system never connected to is about one of ours, even if the address is missing. */
+                    if (g_isolated && !connected && !IsSystemConnection(info->client_connection.conn_id)) {
+                        return Withhold(type, info->client_connection.conn_id);
+                    }
+                    UpdateSystemConnections(info->client_connection.conn_id, connected);
                     return false;
                 }
                 forward = g_managed_connection;
@@ -1302,6 +1428,10 @@ namespace ams::switch2 {
                 const auto &notify = info->client_notify;
                 if (!IsOurConnection(notify.conn_id)) {
                     return Withhold(type, notify.conn_id);
+                }
+                if (notify.op_type == BtdrvGattOperationType_Notification && IdentifyCharacteristic(notify.char_uuid) == Characteristic::Input) {
+                    StoreInput(notify.conn_id, notify.data, notify.size);
+                    return true;
                 }
                 event.result         = notify.result;
                 event.conn_id        = notify.conn_id;
@@ -1343,11 +1473,66 @@ namespace ams::switch2 {
                 break;
 
             default:
-                return false;
+                return g_isolated ? Withhold(type, 0) : false;
         }
 
         Submit(event);
         return !forward;
+    }
+
+    bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info) {
+        if (!g_launched || !g_isolated || hos::GetVersion() < hos::Version_12_0_0 || type == BtdrvEventType_InquiryDevice) {
+            return false;
+        }
+
+        bool ours = false;
+        u32 detail = 0;
+        std::memcpy(&detail, info, sizeof(detail));
+        switch (type) {
+            case BtdrvEventType_Connection:             ours = IsOurAddress(info->connection.v12.addr); break;
+            case BtdrvEventType_Tsi:                    ours = IsOurAddress(info->tsi.addr); detail = info->tsi.status; break;
+            case BtdrvEventType_BurstMode:              ours = IsOurAddress(info->burst_mode.addr); detail = info->burst_mode.status; break;
+            case BtdrvEventType_SetZeroRetransmission:  ours = IsOurAddress(info->set_zero_retransmission.addr); detail = info->set_zero_retransmission.status; break;
+            case BtdrvEventType_MoveToSecondaryPiconet: ours = IsOurAddress(info->move_to_secondary_piconet.addr); detail = info->move_to_secondary_piconet.status; break;
+            case BtdrvEventType_PairingPinCodeRequest:
+            case BtdrvEventType_SspRequest:             detail = 0; break;
+            default: break;
+        }
+        Trace(OpTypeCoreEvent, type, 0, detail, ours);
+        return ours;
+    }
+
+    bool HandleHidEvent(bluetooth::HidEventType type, const bluetooth::HidEventInfo *info) {
+        if (!g_launched || !g_isolated || hos::GetVersion() < hos::Version_12_0_0 || type != BtdrvHidEventType_Connection) {
+            return false;
+        }
+        const bool ours = IsOurAddress(info->connection.v12.addr);
+        Trace(OpTypeHidEvent, type, 0, info->connection.v12.status, ours);
+        return ours;
+    }
+
+    Result HandleSystemCall(u32 command, Result result) {
+        if (!g_launched) {
+            return result;
+        }
+
+        /* btm treats a failed scan request as fatal, but our own use of the radio can make one fail. */
+        const bool is_scan_call = command == 55 || command == 56 || command == 60 || command == 61;
+        const bool mask = is_scan_call && g_isolated && R_FAILED(result);
+        if (command == 55 && R_SUCCEEDED(result)) {
+            g_system_scanning = true;
+        } else if (command == 56 || command == 48) {
+            g_system_scanning = false;
+            if (R_SUCCEEDED(result)) {
+                /* That ended our own scan as well, so let it be started again. */
+                g_scanning = false;
+            }
+        }
+        Trace(OpTypeSystemCall, command, 0, result.GetValue(), mask);
+        if (mask) {
+            return ResultSuccess();
+        }
+        return result;
     }
 
 }

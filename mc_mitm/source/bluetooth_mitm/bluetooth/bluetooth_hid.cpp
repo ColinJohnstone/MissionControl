@@ -16,6 +16,7 @@
 #include "bluetooth_hid.hpp"
 #include "../btdrv_mitm_flags.hpp"
 #include "../../controllers/controller_management.hpp"
+#include "../../switch2/switch2_manager.hpp"
 
 namespace ams::bluetooth::hid {
 
@@ -106,6 +107,10 @@ namespace ams::bluetooth::hid {
         {
             std::scoped_lock lk(g_event_info_lock);
             R_ABORT_UNLESS(btdrvGetHidEventInfo(&g_event_info, sizeof(bluetooth::HidEventInfo), &g_current_event_type));
+        }
+
+        if (switch2::HandleHidEvent(g_current_event_type, &g_event_info)) {
+            return;
         }
 
         switch (g_current_event_type) {

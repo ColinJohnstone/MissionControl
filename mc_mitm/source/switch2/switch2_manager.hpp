@@ -30,4 +30,11 @@ namespace ams::switch2 {
     /* Called from the Bluetooth core event thread for every BLE event. Returns true if the event was ours and must not reach btm. */
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
 
+    /* The same for the other two event channels, which can also mention our controllers. */
+    bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info);
+    bool HandleHidEvent(bluetooth::HidEventType type, const bluetooth::HidEventInfo *info);
+
+    /* Called with the result of a BLE command issued by the system. Returns the result to give back. */
+    Result HandleSystemCall(u32 command, Result result);
+
 }

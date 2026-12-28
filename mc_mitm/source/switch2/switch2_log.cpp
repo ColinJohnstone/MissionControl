@@ -24,12 +24,24 @@ namespace ams::switch2::log {
 
         struct LogFile { const char *path, *old_path; };
         constexpr LogFile LogFiles[] = {
-            { "sdmc:/config/MissionControl/switch2.log", "sdmc:/config/MissionControl/switch2.old.log" },
-            { "sdmc:/switch2.log",                       "sdmc:/switch2.old.log"                       },  /* if the above can't be written */
+            { "sdmc:/switch2.log",                       "sdmc:/switch2.old.log"                       },
+            { "sdmc:/config/MissionControl/switch2.log", "sdmc:/config/MissionControl/switch2.old.log" },  /* if the above can't be written */
         };
         constexpr s64 MaxLogSize = 256_KB;
 
+        /* Lines are collected in memory and written by a low priority thread, as SD card writes are far too slow to do in between inputs. */
+        constexpr size_t BufferSize = 0x2000;
         constinit os::SdkMutex g_lock;
+        constinit char g_buffer[BufferSize] = {};
+        constinit char g_write_buffer[BufferSize] = {};
+        constinit size_t g_used = 0;
+        constinit u32 g_lost = 0;
+        os::Event g_event(os::EventClearMode_AutoClear);
+
+        constexpr s32 ThreadPriority = 10;
+        constexpr size_t ThreadStackSize = 0x3000;
+        alignas(os::ThreadStackAlignment) constinit u8 g_thread_stack[ThreadStackSize];
+        constinit os::ThreadType g_thread;
 
         Result Append(const LogFile &log, const char *data, size_t size) {
             bool exists;
@@ -57,14 +69,45 @@ namespace ams::switch2::log {
             R_SUCCEED();
         }
 
+        void ThreadFunc(void *) {
+            for (;;) {
+                g_event.Wait();
+
+                size_t size;
+                {
+                    std::scoped_lock lk(g_lock);
+                    size = g_used;
+                    std::memcpy(g_write_buffer, g_buffer, size);
+                    g_used = 0;
+                }
+                if (size == 0) {
+                    continue;
+                }
+
+                for (const auto &log : LogFiles) {
+                    if (R_SUCCEEDED(Append(log, g_write_buffer, size))) {
+                        break;
+                    }
+                }
+            }
+        }
+
+    }
+
+    void Launch() {
+        if (!mitm::GetGlobalConfig()->switch2.enable_log) {
+            return;
+        }
+        if (R_SUCCEEDED(os::CreateThread(&g_thread, ThreadFunc, nullptr, g_thread_stack, ThreadStackSize, ThreadPriority))) {
+            os::SetThreadNamePointer(&g_thread, "mc::Switch2Log");
+            os::StartThread(&g_thread);
+        }
     }
 
     void Write(const char *format, ...) {
         if (!mitm::GetGlobalConfig()->switch2.enable_log) {
             return;
         }
-
-        std::scoped_lock lk(g_lock);
 
         char line[0x200];
         const s64 ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
@@ -77,11 +120,17 @@ namespace ams::switch2::log {
 
         length = std::min<int>(length, sizeof(line) - 2);
         line[length++] = '\n';
-        for (const auto &log : LogFiles) {
-            if (R_SUCCEEDED(Append(log, line, length))) {
-                break;
+
+        {
+            std::scoped_lock lk(g_lock);
+            if (g_used + length > BufferSize) {
+                ++g_lost;
+                return;
             }
+            std::memcpy(g_buffer + g_used, line, length);
+            g_used += length;
         }
+        g_event.Signal();
     }
 
     void WriteHex(const char *label, const void *data, size_t size) {

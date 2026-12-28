@@ -28,6 +28,8 @@ Result btdrvWriteHidData2Fwd(Service* srv, BtdrvAddress address, const void *dat
 Result btdrvRegisterHidReportEventFwd(Service* srv, Handle *out_handle);
 Result btdrvGetHidReportEventInfoFwd(Service* srv, Handle *out_handle);
 Result btdrvInitializeBleFwd(Service* srv, Handle *out_handle);
+Result btdrvBleCommandFwd(Service* srv, u32 cmd_id);
+Result btdrvEnableBleScanFilterFwd(Service* srv, bool flag);
 
 #ifdef __cplusplus
 }

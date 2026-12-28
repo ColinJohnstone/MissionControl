@@ -68,3 +68,12 @@ Result btdrvInitializeBleFwd(Service* srv, Handle *out_handle) {
         .out_handles = out_handle,
     );
 }
+
+Result btdrvBleCommandFwd(Service* srv, u32 cmd_id) {
+    return serviceMitmDispatch(srv, cmd_id);
+}
+
+Result btdrvEnableBleScanFilterFwd(Service* srv, bool flag) {
+    const u8 in = flag != 0;
+    return serviceMitmDispatchIn(srv, 61, in);
+}

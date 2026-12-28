@@ -201,6 +201,11 @@ namespace ams::bluetooth::core {
             return;
         }
 
+        // Events about Switch 2 controllers must not reach the system, which doesn't know they're connected
+        if (switch2::HandleCoreEvent(g_current_event_type, &g_event_info)) {
+            return;
+        }
+
         // Look for Switch 2 controllers whenever the console is searching for controllers
         if (hos::GetVersion() >= hos::Version_12_0_0) {
             if (g_current_event_type == BtdrvEventType_InquiryStatus) {

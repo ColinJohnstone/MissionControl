@@ -21,6 +21,7 @@
 #include "bluetooth/bluetooth_ble.hpp"
 #include "../mcmitm_initialization.hpp"
 #include "../controllers/controller_management.hpp"
+#include "../switch2/switch2_manager.hpp"
 #include <switch.h>
 
 namespace ams::mitm::bluetooth {
@@ -159,6 +160,28 @@ namespace ams::mitm::bluetooth {
         }
 
         R_SUCCEED();
+    }
+
+    Result BtdrvMitmService::FinishBleCommand(u32 command, Result result) {
+        // Our own requests come through here as well, only those made by the system are of interest
+        if (m_client_info.program_id == ncm::SystemProgramId::Btm) {
+            R_RETURN(switch2::HandleSystemCall(command, result));
+        }
+        R_RETURN(result);
+    }
+
+    Result BtdrvMitmService::ForwardBleCommand(u32 command) {
+        R_RETURN(this->FinishBleCommand(command, btdrvBleCommandFwd(m_forward_service.get(), command)));
+    }
+
+    Result BtdrvMitmService::EnableBle()           { R_RETURN(this->ForwardBleCommand(47)); }
+    Result BtdrvMitmService::DisableBle()          { R_RETURN(this->ForwardBleCommand(48)); }
+    Result BtdrvMitmService::StartBleScan()        { R_RETURN(this->ForwardBleCommand(55)); }
+    Result BtdrvMitmService::StopBleScan()         { R_RETURN(this->ForwardBleCommand(56)); }
+    Result BtdrvMitmService::ClearBleScanFilters() { R_RETURN(this->ForwardBleCommand(60)); }
+
+    Result BtdrvMitmService::EnableBleScanFilter(bool enable) {
+        R_RETURN(this->FinishBleCommand(61, btdrvEnableBleScanFilterFwd(m_forward_service.get(), enable)));
     }
 
     Result BtdrvMitmService::GetBleManagedEventInfo(sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer) {

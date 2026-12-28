@@ -28,6 +28,12 @@
     AMS_SF_METHOD_INFO(C, H, 37,    Result, RegisterHidReportEvent,           (sf::OutCopyHandle out_handle),                                                           (out_handle),           hos::Version_4_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 38,    Result, GetHidReportEventInfo,            (sf::OutCopyHandle out_handle),                                                           (out_handle),           hos::Version_7_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 46,    Result, InitializeBle,                    (sf::OutCopyHandle out_handle),                                                           (out_handle),           hos::Version_5_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 47,    Result, EnableBle,                        (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 48,    Result, DisableBle,                       (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 55,    Result, StartBleScan,                     (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 56,    Result, StopBleScan,                      (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 60,    Result, ClearBleScanFilters,              (),                                                                                       (),                     hos::Version_9_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 61,    Result, EnableBleScanFilter,              (bool enable),                                                                            (enable),               hos::Version_9_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 79,    Result, GetBleManagedEventInfo,           (sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer), (out_type, out_buffer), hos::Version_5_1_0)                     \
     AMS_SF_METHOD_INFO(C, H, 36,    Result, RegisterHidReportEventDeprecated, (sf::OutCopyHandle out_handle),                                                           (out_handle),           hos::Version_1_0_0, hos::Version_3_0_2) \
     AMS_SF_METHOD_INFO(C, H, 37,    Result, GetHidReportEventInfoDeprecated1, (sf::Out<ams::bluetooth::HidEventType> out_type, const sf::OutPointerBuffer &out_buffer), (out_type, out_buffer), hos::Version_1_0_0, hos::Version_3_0_2) \
@@ -69,6 +75,12 @@ namespace ams::mitm::bluetooth {
             Result GetHidReportEventInfo(sf::OutCopyHandle out_handle);
             /* 5.0.0+ */
             Result InitializeBle(sf::OutCopyHandle out_handle);
+            Result EnableBle();
+            Result DisableBle();
+            Result StartBleScan();
+            Result StopBleScan();
+            Result ClearBleScanFilters();
+            Result EnableBleScanFilter(bool enable);
             Result GetBleManagedEventInfo(sf::Out<ams::bluetooth::BleEventType> out_type, const sf::OutPointerBuffer &out_buffer);
 
             /* Deprecated */
@@ -86,6 +98,10 @@ namespace ams::mitm::bluetooth {
             void RedirectBleEvents(bool redirect);
             void ForwardHidReportEvent();
             void ConsumeHidReportEvent();
+
+        private:
+            Result ForwardBleCommand(u32 command);
+            Result FinishBleCommand(u32 command, Result result);
     };
     static_assert(IsIBtdrvMitmInterface<BtdrvMitmService>);
 

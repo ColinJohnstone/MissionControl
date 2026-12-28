@@ -1238,7 +1238,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 4), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 5), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);

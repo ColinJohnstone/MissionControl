@@ -96,6 +96,7 @@ namespace ams::mitm::hid {
     Result HidMitmService::SendVibrationValue(u32 handle, VibrationValue value, const sf::ClientAppletResourceUserId &aruid) {
         AMS_UNUSED(aruid);
         switch2::SetVibration(handle, value.amp_low, value.freq_low, value.amp_high, value.freq_high);
+        switch2::NotifyVibration();
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     }
 
@@ -104,6 +105,7 @@ namespace ams::mitm::hid {
         for (size_t i = 0; i < std::min(handles.GetSize(), values.GetSize()); ++i) {
             switch2::SetVibration(handles[i], values[i].amp_low, values[i].freq_low, values[i].amp_high, values[i].freq_high);
         }
+        switch2::NotifyVibration();
         R_THROW(sm::mitm::ResultShouldForwardToSession());
     }
 

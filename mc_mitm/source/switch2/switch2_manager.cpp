@@ -18,6 +18,7 @@
 #include "switch2_log.hpp"
 #include "switch2_storage.hpp"
 #include "switch2_motion.hpp"
+#include "switch2_vibration.hpp"
 #include "../hid_mitm/hid_shared_memory.hpp"
 #include "../mcmitm_config.hpp"
 #include "../mcmitm_initialization.hpp"
@@ -62,10 +63,17 @@ namespace ams::switch2 {
         constexpr s64    ListenAfterConnectMs = 30'000;  /* how long to wait for further known controllers once one is connected */
         constexpr s64    ListenQuietMs        = 4'000;   /* stay out of the way while the system sets up Bluetooth */
         constexpr s64    ListenStartMs        = 12'000;
-        constexpr s64    VibrationIntervalMs  = 8;       /* a vibration fades out unless it's repeated */
-        constexpr s64    VibrationIntervalManyMs = 12;   /* with more than two controllers there's less radio time for each */
         constinit std::atomic<bool> g_vibrating = false;
-        constexpr s64    VibrationTimeoutMs   = 3'000;   /* in case a game leaves without switching it off */
+
+        /* For finding out what feels right: the C button goes through these, with as many taps as the number of the mode. */
+        constexpr vibration::Mode VibrationModes[] = {
+            { "every detail, together", 8, 2,  5, 3, false },
+            { "every detail, one by one", 4, 1, 0, 1, false },
+            { "as in build 12", 8, 1, 0, 1, true },
+        };
+        constexpr vibration::Mode VibrationModeMany = { "every detail, many controllers", 12, 3, 11, 3, false };     /* with more than two there's less radio time for each */
+        constinit std::atomic<size_t> g_vibration_mode = 0;
+
         constexpr s64    PlayerUpdateMs       = 1'000;
         constexpr u16    FastInterval = 6, SafeInterval = 12;   /* in units of 1.25ms */
 
@@ -232,46 +240,23 @@ namespace ams::switch2 {
         constinit u8 g_host_address[6] = {};
         constinit bool g_host_address_known = false;
 
-        /* What games want the controllers to do, by player and motor. */
-        struct VibrationSlot {
-            Vibration value, peak;      /* games change it more often than we send it, so short pulses would get lost without the peak */
-            s64 updated = 0;
-        };
-
-        /* Per band, whichever is stronger. */
-        void Strengthen(Vibration *out, const Vibration &other) {
-            if (other.low > out->low) {
-                out->low = other.low;
-                out->low_pitch = other.low_pitch;
-            }
-            if (other.high > out->high) {
-                out->high = other.high;
-                out->high_pitch = other.high_pitch;
-            }
-        }
-
         constinit std::atomic<u32> g_vibration_strongest_low = 0, g_vibration_strongest_high = 0;
         constexpr size_t MaxPlayers = 8;
         constinit os::SdkMutex g_vibration_lock;
-        constinit VibrationSlot g_vibration[MaxPlayers][2] = {};
+        constinit vibration::Queue g_vibration[MaxPlayers][2] = {};     /* what games want the controllers to do, by player and motor */
+
+        /* An example of what games ask for, for the log. */
+        struct TracedVibration { u16 ms; u8 motor; Vibration value; };
+        constinit TracedVibration g_trace[48] = {};
+        constinit size_t g_trace_count = 0;
+        constinit s64 g_trace_started = 0;
+        constinit int g_traces = 0;
+        constexpr int MaxTraces = 4;
+        constinit u32 g_vibration_packets = 0, g_vibration_samples = 0;
         constinit std::atomic<u32> g_vibration_calls = 0;
 
         bool IsRumbleEnabled() { return mitm::GetGlobalConfig()->general.enable_rumble; }
         bool IsMotionEnabled() { return mitm::GetGlobalConfig()->general.enable_motion; }
-
-        /* A player number of -1 stands for any. */
-        Vibration GetVibration(int player, size_t motor, s64 now) {
-            std::scoped_lock lk(g_vibration_lock);
-            Vibration out = {};
-            for (size_t i = 0; i < MaxPlayers; ++i) {
-                VibrationSlot &slot = g_vibration[i][motor];
-                if ((player < 0 || static_cast<size_t>(player) == i) && slot.updated != 0 && now < slot.updated + VibrationTimeoutMs) {
-                    Strengthen(&out, slot.peak);
-                    slot.peak = slot.value;
-                }
-            }
-            return out;
-        }
 
         /* The player lights of the console's own controllers, which is how virtual ones are told who they belong to. */
         int GetPlayerFromLights(u8 lights) {
@@ -487,9 +472,10 @@ namespace ams::switch2 {
 
                 int m_player = -1;
                 u8 m_lights = 0;
-                Vibration m_sent_left = {}, m_sent_right = {};
-                s64 m_vibration_sent = 0;
-                int m_silences = 0;     /* how often to repeat that there's no vibration, in case it gets lost */
+                vibration::Sender m_vibration;
+                s64 m_test_next = 0;
+                int m_test_step = 0, m_test_steps = 0;
+                bool m_c_pressed = false;
                 u8 m_vibration_sequence = 0;
                 u32 m_vibration_errors = 0;
 
@@ -736,6 +722,14 @@ namespace ams::switch2 {
                         m_last_buttons = report.buttons;
                     }
 
+                    if (const bool pressed = (report.buttons & Button_C) != 0; std::exchange(m_c_pressed, pressed) != pressed && pressed && IsRumbleEnabled()) {
+                        const size_t mode = (g_vibration_mode + 1) % util::size(VibrationModes);
+                        g_vibration_mode = mode;
+                        m_test_next  = NowMs();
+                        m_test_step  = 0;
+                        m_test_steps = (mode + 1) * TapSteps;
+                        log::Write("[%zu] rumble mode %zu: %s", m_index, mode + 1, VibrationModes[mode].name);
+                    }
                     if (m_dropped) {
                         constexpr u32 AnyButton = 0x03ffffff;
                         const bool pressed = (report.buttons & AnyButton) != 0;
@@ -765,31 +759,47 @@ namespace ams::switch2 {
                     log::Write("[%zu] player lights %x, player %d: 0x%x", m_index, lights, m_player + 1, rc.GetValue());
                 }
 
+                /* A few taps, shaped like one of the Switch 2's own but stronger. */
+                static constexpr int TapSteps = 60, TapStepMs = 5;
+                void UpdateTest(s64 now) {
+                    constexpr Vibration Tap[] = {
+                        { 1540, 510, 415, 478 }, { 5130, 6150, 406, 499 }, { 13070, 8710, 409, 469 }, { 16400, 6660, 391, 463 }, { 11020, 2820, 379, 451 }, { 8710, 510, 373, 451 }, { 3070, 510, 355, 478 }, {},
+                    };
+                    while (m_test_step < m_test_steps && now >= m_test_next) {
+                        if (const size_t step = m_test_step % TapSteps; step < util::size(Tap)) {
+                            for (auto &queue : g_vibration[m_player]) {
+                                queue.Push(Tap[step], now);
+                            }
+                        }
+                        m_test_next += TapStepMs;
+                        ++m_test_step;
+                    }
+                }
+
                 void UpdateVibration(s64 now) {
-                    if (m_step != Step::Running || !IsRumbleEnabled()) {
+                    if (m_step != Step::Running || !IsRumbleEnabled() || !m_attached || m_player < 0 || m_player >= static_cast<int>(MaxPlayers)) {
                         return;
                     }
-                    const s64 interval = CountLinks() > 2 ? VibrationIntervalManyMs : VibrationIntervalMs;
-                    if (now < m_vibration_sent + interval) {
-                        return;
+
+                    vibration::Packet packet;
+                    {
+                        std::scoped_lock lk(g_vibration_lock);
+                        this->UpdateTest(now);
+                        auto &motors = g_vibration[m_player];
+                        const auto &mode = CountLinks() > 2 ? VibrationModeMany : VibrationModes[g_vibration_mode];
+                        const bool send = m_vibration.GetNext(std::addressof(packet), m_pid != ProductIdJoyCon2Right ? std::addressof(motors[0]) : nullptr, m_pid != ProductIdJoyCon2Left ? std::addressof(motors[1]) : nullptr, mode, now);
+                        if (m_vibration.IsActive() || m_test_step < m_test_steps || motors[0].GetCount() > 0 || motors[1].GetCount() > 0) {
+                            g_vibrating = true;
+                        }
+                        if (!send) {
+                            return;
+                        }
+                        ++g_vibration_packets;
+                        g_vibration_samples += packet.count;
                     }
-                    const Vibration left  = m_attached ? GetVibration(m_player, 0, now) : Vibration{};
-                    const Vibration right = m_attached ? GetVibration(m_player, 1, now) : Vibration{};
-                    const bool silent = (left.low | left.high | right.low | right.high) == 0;
-                    if (!silent) {
-                        m_silences = 3;
-                        g_vibrating = true;
-                    }
-                    if (m_silences == 0) {
-                        return;
-                    }
-                    if (silent) {
-                        --m_silences;
-                    }
-                    m_vibration_sent = now;
 
                     u8 report[VibrationReportSize];
-                    BuildVibrationReport(report, m_pid, m_vibration_sequence++, left, right);
+                    BuildVibrationReport(report, m_pid, m_vibration_sequence++, packet.left, packet.right, packet.count);
                     const Result rc = this->Write(GetVibrationUuid(m_pid), report, sizeof(report));
                     if (R_FAILED(rc) && m_vibration_errors++ < 5) {
                         log::Write("[%zu] vibration not sent: 0x%x", m_index, rc.GetValue());
@@ -1252,6 +1262,7 @@ namespace ams::switch2 {
                         if (low != 0 || high != 0) {
                             log::Write("strongest vibration asked for in 30s: low=%u%% high=%u%%", low * 100 / 0xffff, high * 100 / 0xffff);
                         }
+                        LogVibration();
                     }
                     if (const u32 calls = g_vibration_calls; calls > 0 && !m_logged_vibration) {
                         m_logged_vibration = true;
@@ -1406,6 +1417,41 @@ namespace ams::switch2 {
                     g_inquiry = Inquiry::None;
                     log::Write("our turn to search is over");
                     bluetooth::core::InjectInquiryStatus(false, 0);
+                }
+
+                static void LogVibration() {
+                    static constinit TracedVibration s_trace[util::size(g_trace)];
+                    static constinit u32 s_calls = 0;
+                    u32 merged = 0, packets, samples;
+                    size_t count = 0;
+                    {
+                        std::scoped_lock lk(g_vibration_lock);
+                        for (const auto &player : g_vibration) {
+                            merged += player[0].GetMerged() + player[1].GetMerged();
+                        }
+                        packets = std::exchange(g_vibration_packets, 0);
+                        samples = std::exchange(g_vibration_samples, 0);
+                        if (g_trace_count == util::size(g_trace) && g_traces < MaxTraces) {
+                            count = std::exchange(g_trace_count, 0);
+                            ++g_traces;
+                            std::copy(std::begin(g_trace), std::end(g_trace), std::begin(s_trace));
+                        }
+                    }
+                    const u32 calls = g_vibration_calls;
+                    if (packets > 0) {
+                        log::Write("vibration in 30s: asked for %u times, sent %u packets with %u samples, merged %u so far, mode %zu", calls - s_calls, packets, samples, merged, g_vibration_mode + 1);
+                    }
+                    s_calls = calls;
+                    /* Time, motor, then strength and pitch of the low and high band. */
+                    for (size_t i = 0; i < count; i += 6) {
+                        char line[256];
+                        size_t length = 0;
+                        for (size_t k = i; k < std::min(i + 6, count) && length < sizeof(line); ++k) {
+                            const auto &t = s_trace[k];
+                            length += std::snprintf(line + length, sizeof(line) - length, " %u%c:%u@%u,%u@%u", t.ms, t.motor == 0 ? 'L' : 'R', t.value.low * 1000u / 0xffff, t.value.low_pitch, t.value.high * 1000u / 0xffff, t.value.high_pitch);
+                        }
+                        log::Write("vibration example:%s", line);
+                    }
                 }
 
                 /* Finds out which player each controller belongs to. */
@@ -1715,7 +1761,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 12), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 13), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -2050,14 +2096,24 @@ namespace ams::switch2 {
         }
         {
             std::scoped_lock lk(g_vibration_lock);
-            VibrationSlot &slot = g_vibration[player][motor];
-            slot.value = MakeVibration(low, low_hz, high, high_hz);
-            Strengthen(&slot.peak, slot.value);
-            slot.updated = NowMs();
-            g_vibration_strongest_low  = std::max<u32>(g_vibration_strongest_low, slot.value.low);
-            g_vibration_strongest_high = std::max<u32>(g_vibration_strongest_high, slot.value.high);
+            const s64 now = NowMs();
+            const Vibration value = MakeVibration(low, low_hz, high, high_hz);
+            g_vibration[player][motor].Push(value, now);
+            g_vibration_strongest_low  = std::max<u32>(g_vibration_strongest_low, value.low);
+            g_vibration_strongest_high = std::max<u32>(g_vibration_strongest_high, value.high);
+
+            if (g_trace_count == 0 && g_traces < MaxTraces && value.low > 0xffff / 20) {
+                g_trace_started = now;
+            }
+            if (g_trace_count > 0 ? g_trace_count < util::size(g_trace) : g_trace_started == now) {
+                g_trace[g_trace_count++] = { static_cast<u16>(std::min<s64>(now - g_trace_started, 0xffff)), static_cast<u8>(motor), value };
+            }
         }
         ++g_vibration_calls;
+    }
+
+    void NotifyVibration() {
+        g_wake_event.Signal();
     }
 
     bool IsMotionWanted() {
@@ -2066,9 +2122,10 @@ namespace ams::switch2 {
 
     void StopVibration() {
         std::scoped_lock lk(g_vibration_lock);
+        const s64 now = NowMs();
         for (auto &player : g_vibration) {
-            for (auto &slot : player) {
-                slot = {};
+            for (auto &queue : player) {
+                queue.Push({}, now);
             }
         }
     }

@@ -237,7 +237,7 @@ namespace ams::switch2::protocol {
         return { convert(low), convert(high), MakePitch(low_hz, VibrationLowDefault), MakePitch(high_hz, VibrationHighDefault) };
     }
 
-    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right) {
+    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, const Vibration *left, const Vibration *right, size_t count) {
         /* The motors can be driven harder than is good for them. These are within what BlueRetro has been using. */
         constexpr uint32_t Scale = 1023, MaxLow = 808, MaxHigh = 380;
 
@@ -252,20 +252,25 @@ namespace ams::switch2::protocol {
                 high = high > 2 ? high : 2;
             }
             const uint32_t low_pitch = vibration.low_pitch & 0x3ff, high_pitch = vibration.high_pitch & 0x3ff;
-            dst[0] = 0x50 | (sequence & 0xf);   /* one sample; there's room for up to three, but that didn't feel any stronger */
-            dst[1] = low_pitch & 0xff;
-            dst[2] = (low_pitch >> 8) | ((low & 0x3f) << 2);
-            dst[3] = (low >> 6) | ((high_pitch & 0xf) << 4);
-            dst[4] = (high_pitch >> 4) | ((high & 0x3) << 6);
-            dst[5] = high >> 2;
+            dst[0] = low_pitch & 0xff;
+            dst[1] = (low_pitch >> 8) | ((low & 0x3f) << 2);
+            dst[2] = (low >> 6) | ((high_pitch & 0xf) << 4);
+            dst[3] = (high_pitch >> 4) | ((high & 0x3) << 6);
+            dst[4] = high >> 2;
+        };
+        const auto fill = [&](uint8_t *dst, const Vibration *samples) {
+            dst[0] = 0x40 | (count << 4) | (sequence & 0xf);
+            for (size_t i = 0; i < count; ++i) {
+                encode(dst + 1 + 5 * i, samples[i]);
+            }
         };
 
         std::memset(out, 0, VibrationReportSize);
         if (pid == ProductIdProController2) {
-            encode(out + 0x01, left);
-            encode(out + 0x11, right);
+            fill(out + 0x01, left);
+            fill(out + 0x11, right);
         } else {
-            encode(out + 0x01, pid == ProductIdJoyCon2Left ? left : right);
+            fill(out + 0x01, pid == ProductIdJoyCon2Left ? left : right);
         }
     }
 

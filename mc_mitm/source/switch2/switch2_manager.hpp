@@ -37,6 +37,7 @@ namespace ams::switch2 {
 
     /* Called when a game sets the vibration of a controller. The handle is that of the hid service: style, player and motor (0 left, 1 right). */
     void SetVibration(u32 handle, float low, float low_hz, float high, float high_hz);
+    void NotifyVibration();     /* once all values that belong together are set */
     void StopVibration();
 
     /* Whether there are controllers whose motion games could be interested in. */

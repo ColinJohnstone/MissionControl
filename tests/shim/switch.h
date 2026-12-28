@@ -4,6 +4,7 @@ extern "C" {
 #include <switch/types.h>
 #include <switch/result.h>
 #include <switch/services/btdrv.h>
+#include <switch/services/btm.h>
 #include <switch/services/hid.h>
 #include <switch/services/hiddbg.h>
 }

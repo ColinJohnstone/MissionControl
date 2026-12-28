@@ -127,6 +127,59 @@ namespace ams::switch2 {
         constinit std::atomic<s64> g_scan_events_until = 0;
 
         constinit std::atomic<u32> g_connect_timeouts = 0;
+        constinit std::atomic<bool> g_connect_failed = false;
+
+        /* The system registers its own GATT clients at boot, which can use up every slot there is. We note them so one can be borrowed. */
+        constexpr size_t MaxSystemClients = 8;
+        constinit os::SdkMutex g_system_clients_lock;
+        constinit u8 g_system_clients[MaxSystemClients] = {};
+        constinit size_t g_system_client_count = 0;
+
+        void UpdateSystemClients(u8 client_if, bool registered) {
+            std::scoped_lock lk(g_system_clients_lock);
+            for (size_t i = 0; i < g_system_client_count; ++i) {
+                if (g_system_clients[i] == client_if) {
+                    if (!registered) {
+                        g_system_clients[i] = g_system_clients[--g_system_client_count];
+                    }
+                    return;
+                }
+            }
+            if (registered && g_system_client_count < MaxSystemClients) {
+                g_system_clients[g_system_client_count++] = client_if;
+            }
+        }
+
+        /* Slots are taken from the end, since the system itself hands them out from the start. */
+        u8 GetBorrowedClient(size_t index) {
+            std::scoped_lock lk(g_system_clients_lock);
+            return index < g_system_client_count ? g_system_clients[g_system_client_count - 1 - index] : InvalidClientIf;
+        }
+
+        size_t GetSystemClientCount() {
+            std::scoped_lock lk(g_system_clients_lock);
+            return g_system_client_count;
+        }
+
+        /* Address we're connecting to, so the connection can be recognised whichever client it's made with. */
+        constinit std::atomic<u64> g_connecting_address = 0;
+
+        /* While set, the system made the connection for us and needs to see its events too. */
+        constinit std::atomic<bool> g_managed_connection = false;
+        constinit std::atomic<bool> g_managed_scan = false;
+
+        constinit std::atomic<u32> g_advertisements = 0;
+        constinit std::atomic<u32> g_scan_samples = 0;
+        constexpr u8 OpTypeScanSample = 0xee;
+
+        u64 PackAddress(const bluetooth::Address &address) {
+            u64 out = 0;
+            std::memcpy(&out, &address, sizeof(address));
+            return out;
+        }
+
+        enum class ConnectMethod : u8 { Own, Borrowed, Managed, Count };
+        constexpr const char *ConnectMethodNames[] = { "own client", "borrowed client", "system" };
 
         bool IsOurConnection(u32 conn_id) {
             if (conn_id != InvalidConnId && g_pending_conn_id == conn_id) {
@@ -222,6 +275,8 @@ namespace ams::switch2 {
 
                 bluetooth::Address m_address = {};
                 u16 m_pid = 0;
+                u8 m_client_if = InvalidClientIf;
+                ConnectMethod m_method = ConnectMethod::Own;
                 u32 m_conn_id = InvalidConnId;
 
                 StickCalibration m_left_calibration = DefaultStickCalibration, m_right_calibration = DefaultStickCalibration;
@@ -240,21 +295,36 @@ namespace ams::switch2 {
                 bool IsSettingUp() const { return m_step != Step::Idle && m_step != Step::Running; }
                 bool IsConnection(u32 conn_id) const { return !this->IsIdle() && m_conn_id == conn_id && conn_id != InvalidConnId; }
                 bool IsConnecting(const bluetooth::Address &address) const { return m_step == Step::Connecting && utils::BluetoothAddressCompare(m_address, address); }
+                ConnectMethod GetMethod() const { return m_method; }
                 bool HasAddress(const bluetooth::Address &address) const { return !this->IsIdle() && utils::BluetoothAddressCompare(m_address, address); }
 
-                bool Connect(const bluetooth::Address &address, u16 pid) {
+                bool Connect(const bluetooth::Address &address, u16 pid, ConnectMethod method, u8 client_if) {
                     const size_t index = m_index;
                     *this = Controller();
                     m_index   = index;
                     m_address = address;
                     m_pid     = pid;
+                    m_client_if = client_if;
+                    m_method  = method;
+                    g_connecting_address = PackAddress(address);
+                    g_managed_connection = method == ConnectMethod::Managed;
 
                     /* 15ms, no latency, 3s supervision timeout. */
                     const BtdrvBleConnectionParameter param = { .min_conn_interval = 12, .max_conn_interval = 12, .min_ce_length = 0, .max_ce_length = 0, .slave_latency = 0, .supervision_tout = 300 };
                     const Result param_result = btdrvSetBleConnectionParameter(address, &param, true);
 
-                    const Result rc = btdrvConnectGattServer(g_client_if, address, true, 0);
-                    log::Write("[%zu] connecting to %s: params=0x%x connect=0x%x", m_index, GetProductName(pid), param_result.GetValue(), rc.GetValue());
+                    Result rc = ResultSuccess();
+                    if (method == ConnectMethod::Managed) {
+                        /* Only hold a btm session for as long as it's needed, there are very few of them. */
+                        rc = btmInitialize();
+                        if (R_SUCCEEDED(rc)) {
+                            rc = btmBleConnect(address);
+                            btmExit();
+                        }
+                    } else {
+                        rc = btdrvConnectGattServer(client_if, address, true, 0);
+                    }
+                    log::Write("[%zu] connecting to %s using %s (client_if=%u): params=0x%x connect=0x%x", m_index, GetProductName(pid), ConnectMethodNames[static_cast<u8>(method)], client_if, param_result.GetValue(), rc.GetValue());
                     if (R_FAILED(rc)) {
                         return false;
                     }
@@ -293,7 +363,7 @@ namespace ams::switch2 {
                     if (m_conn_id != InvalidConnId) {
                         static_cast<void>(btdrvDisconnectGattServer(m_conn_id));
                     } else {
-                        static_cast<void>(btdrvCancelConnectGattServer(g_client_if, m_address, true));
+                        static_cast<void>(btdrvCancelConnectGattServer(m_client_if, m_address, true));
                     }
                     this->Reset();
                 }
@@ -397,6 +467,7 @@ namespace ams::switch2 {
 
                     if (m_step == Step::Connecting) {
                         ++g_connect_timeouts;
+                        g_connect_failed = true;
                         this->Abort("connection timed out");
                     } else if (m_attempts < StepAttempts) {
                         log::Write("[%zu] %s: no answer, retrying", m_index, StepNames[static_cast<u8>(m_step)]);
@@ -612,8 +683,21 @@ namespace ams::switch2 {
                 bool m_data_path_registered = false;
                 s64 m_register_deadline = 0;
                 s64 m_retry_after = 0;
-                s64 m_scan_until = 0;
+                s64 m_scan_until = 0, m_scan_retry_after = 0;
                 u32 m_scan_results = 0;
+
+                int m_register_attempts = 0;
+                bool m_logged_clients = false;
+                ConnectMethod m_method = ConnectMethod::Own;
+
+                /* Ways of scanning, tried in turn until one of them finds a controller. */
+                enum class ScanMode : u8 { Unfiltered, Filtered, Managed, Count };
+                static constexpr const char *ScanModeNames[] = { "unfiltered", "filtered", "system" };
+                static constexpr s64 ScanModeDurationMs = 8'000;
+                ScanMode m_scan_mode = ScanMode::Unfiltered;
+                bool m_scan_mode_works = false;
+                s64 m_scan_mode_until = 0;
+                size_t m_scan_product = 0;
 
             public:
                 void Tick() {
@@ -630,6 +714,10 @@ namespace ams::switch2 {
                         controller.Tick(now);
                     }
 
+                    if (g_connect_failed.exchange(false)) {
+                        this->NextMethod();
+                    }
+
                     if (const u32 dropped = g_queue.TakeDropped(); dropped > 0) {
                         log::Write("dropped %u events", dropped);
                     }
@@ -641,24 +729,34 @@ namespace ams::switch2 {
                     }
 
                     /* Sleep mode may have silently invalidated our registration, so start over if connecting keeps failing. */
-                    if (g_connect_timeouts >= 2 && g_client_if != InvalidClientIf) {
-                        const Result rc = btdrvUnregisterGattClient(g_client_if);
-                        log::Write("repeated connection timeouts, registering again: 0x%x", rc.GetValue());
-                        g_client_if = InvalidClientIf;
+                    if (g_connect_timeouts >= 2) {
+                        if (g_client_if != InvalidClientIf) {
+                            const Result rc = btdrvUnregisterGattClient(g_client_if);
+                            log::Write("repeated connection timeouts, registering again: 0x%x", rc.GetValue());
+                            g_client_if = InvalidClientIf;
+                        }
+                        m_register_attempts = 0;
                         g_connect_timeouts = 0;
                     }
 
                     const bool want_scan = now < m_scan_until && this->CanConnect();
-                    if (want_scan && !g_scanning && now >= m_retry_after) {
-                        if (g_client_if == InvalidClientIf) {
-                            if (!g_registering) {
-                                this->Register(now);
-                            }
-                        } else {
-                            this->StartScan(now);
+                    if (want_scan) {
+                        if (!m_logged_clients) {
+                            this->LogClients();
                         }
-                    } else if (!want_scan && g_scanning) {
+                        if (g_client_if == InvalidClientIf && !g_registering && now >= m_retry_after) {
+                            this->Register(now);
+                        }
+                    }
+
+                    if (g_scanning && (!want_scan || (!m_scan_mode_works && now >= m_scan_mode_until))) {
                         this->StopScan();
+                        if (want_scan) {
+                            this->NextScanMode();
+                        }
+                    }
+                    if (want_scan && !g_scanning && !g_registering && now >= m_scan_retry_after) {
+                        this->StartScan(now);
                     }
                 }
 
@@ -716,6 +814,25 @@ namespace ams::switch2 {
                     return has_free_slot;
                 }
 
+                /* Everything here is purely diagnostic. */
+                void LogClients() {
+                    m_logged_clients = true;
+                    log::Write("system GATT clients: %zu, last ones: %u %u %u %u", GetSystemClientCount(), GetBorrowedClient(0), GetBorrowedClient(1), GetBorrowedClient(2), GetBorrowedClient(3));
+
+                    Result rc = btmInitialize();
+                    if (R_SUCCEEDED(rc)) {
+                        BtmGattClientConditionList list = {};
+                        rc = btmBleGetGattClientConditionList(&list);
+                        btmExit();
+                        if (R_SUCCEEDED(rc)) {
+                            log::WriteHex("GATT client conditions", &list, sizeof(list));
+                        }
+                    }
+                    if (R_FAILED(rc)) {
+                        log::Write("couldn't query btm: 0x%x", rc.GetValue());
+                    }
+                }
+
                 void Register(s64 now) {
                     if (!m_data_path_registered) {
                         /* Notifications for a service are only delivered once it's assigned to an event path. */
@@ -726,61 +843,166 @@ namespace ams::switch2 {
                         m_data_path_registered = R_SUCCEEDED(little_result) || R_SUCCEEDED(big_result);
                     }
 
+                    /* There's no point in insisting if the system's own clients are there to be used. */
+                    const int max_attempts = GetSystemClientCount() > 0 ? 1 : 3;
+                    if (m_register_attempts >= max_attempts) {
+                        return;
+                    }
+
+                    BtdrvGattAttributeUuid uuid = MakeUuid(ClientUuid, true);
+                    if (m_register_attempts == 1) {
+                        uuid = {};
+                        uuid.size = 2;
+                        uuid.uuid[0] = 0x32;
+                        uuid.uuid[1] = 0x53;
+                    } else if (m_register_attempts == 2) {
+                        const Result rc = btdrvEnableBle();
+                        log::Write("enable BLE: 0x%x", rc.GetValue());
+                    }
+                    ++m_register_attempts;
+
                     g_registering = true;
                     m_register_deadline = now + RegisterTimeoutMs;
-
-                    const BtdrvGattAttributeUuid uuid = MakeUuid(ClientUuid, true);
                     const Result rc = btdrvRegisterGattClient(&uuid);
-                    log::Write("register GATT client: 0x%x", rc.GetValue());
+                    log::Write("register GATT client, attempt %d: 0x%x", m_register_attempts, rc.GetValue());
                     if (R_FAILED(rc)) {
                         g_registering = false;
-                        m_retry_after = now + RegisterTimeoutMs;
+                        m_retry_after = now + 1'000;
                     }
                 }
 
+                void NextScanMode() {
+                    if (m_scan_mode == ScanMode::Managed) {
+                        m_scan_product = (m_scan_product + 1) % 3;
+                    }
+                    m_scan_mode = static_cast<ScanMode>((static_cast<u8>(m_scan_mode) + 1) % static_cast<u8>(ScanMode::Count));
+                }
+
                 void StartScan(s64 now) {
-                    m_scan_results = 0;
-                    g_scanning = true;
-                    const Result filter_result = btdrvEnableBleScanFilter(false);
-                    const Result rc = btdrvStartBleScan();
-                    log::Write("start scan: filter=0x%x scan=0x%x", filter_result.GetValue(), rc.GetValue());
+                    m_scan_results   = 0;
+                    g_advertisements = 0;
+                    g_scan_samples   = 0;
+                    g_managed_scan   = m_scan_mode == ScanMode::Managed;
+                    g_scanning       = true;
+                    m_scan_mode_until = now + ScanModeDurationMs;
+
+                    Result setup = ResultSuccess(), rc = ResultSuccess();
+                    switch (m_scan_mode) {
+                        case ScanMode::Unfiltered:
+                            setup = btdrvEnableBleScanFilter(false);
+                            rc = btdrvStartBleScan();
+                            break;
+
+                        case ScanMode::Filtered: {
+                            static constexpr u8 Pattern[] = { 0x53, 0x05, 0x01, 0x00, 0x03, 0x7e, 0x05 };
+                            BtdrvBleAdvertiseFilter filter = {};
+                            filter.adv.type  = 0xff;
+                            filter.adv.size  = sizeof(Pattern);
+                            filter.mask_size = sizeof(Pattern);
+                            std::memcpy(filter.adv.data, Pattern, sizeof(Pattern));
+                            std::memset(filter.mask, 0xff, sizeof(Pattern));
+                            static_cast<void>(btdrvClearBleScanFilters());
+                            setup = btdrvAddBleScanFilterCondition(&filter);
+                            static_cast<void>(btdrvEnableBleScanFilter(true));
+                            rc = btdrvStartBleScan();
+                            break;
+                        }
+
+                        case ScanMode::Managed: {
+                            static constexpr u16 Products[] = { ProductIdProController2, ProductIdJoyCon2Left, ProductIdJoyCon2Right };
+                            const BtdrvBleAdvertisePacketParameter param = { .company_id = 0x0553, .pattern_data = { 0x01, 0x00, 0x03, 0x7e, 0x05, static_cast<u8>(Products[m_scan_product]) } };
+                            setup = btmInitialize();
+                            if (R_SUCCEEDED(setup)) {
+                                rc = btmStartBleScanForGeneral(param);
+                                btmExit();
+                            }
+                            break;
+                        }
+
+                        default:
+                            break;
+                    }
+
+                    log::Write("start scan (%s): setup=0x%x scan=0x%x", ScanModeNames[static_cast<u8>(m_scan_mode)], setup.GetValue(), rc.GetValue());
                     if (R_FAILED(rc)) {
                         g_scanning = false;
-                        m_retry_after = now + 2'000;
+                        m_scan_retry_after = now + 1'000;
+                        if (!m_scan_mode_works) {
+                            this->NextScanMode();
+                        }
                     }
                 }
 
                 void StopScan() {
                     g_scan_events_until = NowMs() + 2'000;
-                    const Result rc = btdrvStopBleScan();
+                    Result rc = ResultSuccess();
+                    if (m_scan_mode == ScanMode::Managed) {
+                        rc = btmInitialize();
+                        if (R_SUCCEEDED(rc)) {
+                            rc = btmStopBleScanForGeneral();
+                            btmExit();
+                        }
+                    } else {
+                        rc = btdrvStopBleScan();
+                    }
                     g_scanning = false;
-                    log::Write("stop scan: 0x%x, %u matching advertisements", rc.GetValue(), m_scan_results);
+                    log::Write("stop scan (%s): 0x%x, heard %u advertisements, %u from supported controllers", ScanModeNames[static_cast<u8>(m_scan_mode)], rc.GetValue(), g_advertisements.load(), m_scan_results);
+                }
+
+                static u8 GetClient(ConnectMethod method, size_t slot) {
+                    switch (method) {
+                        case ConnectMethod::Own:      return g_client_if;
+                        case ConnectMethod::Borrowed: return GetBorrowedClient(slot);
+                        default:                      return InvalidClientIf;
+                    }
+                }
+
+                void NextMethod() {
+                    m_method = static_cast<ConnectMethod>((static_cast<u8>(m_method) + 1) % static_cast<u8>(ConnectMethod::Count));
                 }
 
                 void HandleScanResult(const Event &event) {
+                    if (event.op_type == OpTypeScanSample) {
+                        log::WriteHex("scan sample (status, device type, address type, count, AD types)", event.data, event.size);
+                        return;
+                    }
+
                     const bool pairing = event.data[0] != 0;
                     if (m_scan_results++ < 5) {
                         log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : "looking for another console (hold its sync button)");
                     }
+                    m_scan_mode_works = true;
                     if (!g_scanning || !pairing || !CanConnect()) {
                         return;
                     }
 
-                    Controller *slot = nullptr;
-                    for (auto &controller : g_controllers) {
-                        if (controller.HasAddress(event.address)) {
+                    size_t slot = MaxControllers;
+                    for (size_t i = 0; i < MaxControllers; ++i) {
+                        if (g_controllers[i].HasAddress(event.address)) {
                             return;
                         }
-                        if (slot == nullptr && controller.IsIdle()) {
-                            slot = &controller;
+                        if (slot == MaxControllers && g_controllers[i].IsIdle()) {
+                            slot = i;
                         }
+                    }
+                    if (slot == MaxControllers) {
+                        return;
                     }
 
                     this->StopScan();
-                    if (slot != nullptr && !slot->Connect(event.address, event.value)) {
-                        /* The registration doesn't survive the radio being turned off, for example by sleep mode. */
-                        g_client_if = InvalidClientIf;
-                        m_retry_after = NowMs() + 1'000;
+                    m_scan_retry_after = NowMs() + 500;
+
+                    /* Skip methods that have nothing to connect with. */
+                    while (m_method != ConnectMethod::Managed && GetClient(m_method, slot) == InvalidClientIf) {
+                        this->NextMethod();
+                    }
+                    if (!g_controllers[slot].Connect(event.address, event.value, m_method, GetClient(m_method, slot))) {
+                        if (m_method == ConnectMethod::Own) {
+                            /* The registration doesn't survive the radio being turned off, for example by sleep mode. */
+                            g_client_if = InvalidClientIf;
+                            m_register_attempts = 0;
+                        }
+                        this->NextMethod();
                     }
                 }
 
@@ -801,6 +1023,9 @@ namespace ams::switch2 {
 
                     for (auto &controller : g_controllers) {
                         if (controller.IsConnection(event.conn_id) || controller.IsConnecting(event.address)) {
+                            if (controller.IsConnecting(event.address)) {
+                                g_connect_failed = true;
+                            }
                             controller.OnDisconnected(event.value);
                             return;
                         }
@@ -836,7 +1061,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started, system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 2), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -897,9 +1122,16 @@ namespace ams::switch2 {
     }
 
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info) {
+        /* The system's clients are registered during boot, possibly before our own thread is up. */
         if (!g_launched) {
+            if (type == BtdrvBleEventType_ClientRegistration && info->client_registration.result == 0) {
+                UpdateSystemClients(info->client_registration.client_if, info->client_registration.status != 0);
+            }
             return false;
         }
+
+        /* Whether the system gets to see the event as well. */
+        bool forward = false;
 
         Event event = {};
         event.type = type;
@@ -907,6 +1139,10 @@ namespace ams::switch2 {
         switch (type) {
             case BtdrvBleEventType_ClientRegistration:
                 if (!g_registering.exchange(false)) {
+                    /* Not ours, so it's one of the system's. */
+                    if (info->client_registration.result == 0) {
+                        UpdateSystemClients(info->client_registration.client_if, info->client_registration.status != 0);
+                    }
                     return false;
                 }
                 event.result    = info->client_registration.result;
@@ -919,8 +1155,10 @@ namespace ams::switch2 {
 
             case BtdrvBleEventType_ScanResult: {
                 if (!g_scanning) {
-                    return NowMs() < g_scan_events_until;
+                    return !g_managed_scan && NowMs() < g_scan_events_until;
                 }
+                ++g_advertisements;
+                forward = g_managed_scan;
                 const auto &scan = info->scan_result;
                 bool found = false;
                 for (size_t i = 0; i < std::min<size_t>(scan.count, util::size(scan.ad_list)) && !found; ++i) {
@@ -932,18 +1170,31 @@ namespace ams::switch2 {
                     }
                 }
                 if (!found) {
-                    return true;
+                    /* Record the shape of the first few, without anything that identifies other people's devices. */
+                    if (g_scan_samples++ < 3) {
+                        event.op_type = OpTypeScanSample;
+                        event.data[event.size++] = scan.status;
+                        event.data[event.size++] = scan.device_type;
+                        event.data[event.size++] = scan.ble_addr_type;
+                        event.data[event.size++] = scan.count;
+                        for (size_t i = 0; i < util::size(scan.ad_list); ++i) {
+                            event.data[event.size++] = scan.ad_list[i].type;
+                        }
+                        Submit(event);
+                    }
+                    return !forward;
                 }
                 break;
             }
 
             case BtdrvBleEventType_ScanFilter:
-                return g_scanning || NowMs() < g_scan_events_until;
+                return !g_managed_scan && (g_scanning || NowMs() < g_scan_events_until);
 
             case BtdrvBleEventType_ClientConnection:
-                if (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if) {
+                if (!IsOurConnection(info->client_connection.conn_id) && PackAddress(info->client_connection.address) != g_connecting_address && (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.result  = info->client_connection.result;
                 event.status  = info->client_connection.status;
                 event.conn_id = info->client_connection.conn_id;
@@ -958,6 +1209,7 @@ namespace ams::switch2 {
                 if (!IsOurConnection(info->connection_update.conn_id)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.result  = info->connection_update.result;
                 event.conn_id = info->connection_update.conn_id;
                 event.value   = info->connection_update.conn_interval;
@@ -967,6 +1219,7 @@ namespace ams::switch2 {
                 if (!IsOurConnection(info->preferred_connection_parameters.conn_id)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.conn_id = info->preferred_connection_parameters.conn_id;
                 event.value   = info->preferred_connection_parameters.max_conn_interval;
                 break;
@@ -978,6 +1231,7 @@ namespace ams::switch2 {
                 }
                 event.result         = notify.result;
                 event.conn_id        = notify.conn_id;
+                forward = g_managed_connection && notify.op_type != BtdrvGattOperationType_Notification;
                 event.op_type        = notify.op_type;
                 event.characteristic = IdentifyCharacteristic(notify.char_uuid);
                 event.size           = std::min<size_t>(notify.size, sizeof(event.data));
@@ -993,6 +1247,7 @@ namespace ams::switch2 {
                 if (!IsOurConnection(info->client_cache_save.conn_id)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.result  = info->client_cache_save.result;
                 event.conn_id = info->client_cache_save.conn_id;
                 event.value   = info->client_cache_save.count;
@@ -1002,6 +1257,7 @@ namespace ams::switch2 {
                 if (!IsOurConnection(info->client_cache_load.conn_id)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.result  = info->client_cache_load.result;
                 event.conn_id = info->client_cache_load.conn_id;
                 break;
@@ -1010,6 +1266,7 @@ namespace ams::switch2 {
                 if (!IsOurConnection(info->client_configure_mtu.conn_id)) {
                     return false;
                 }
+                forward = g_managed_connection;
                 event.result  = info->client_configure_mtu.result;
                 event.conn_id = info->client_configure_mtu.conn_id;
                 event.value   = info->client_configure_mtu.mtu;
@@ -1020,7 +1277,7 @@ namespace ams::switch2 {
         }
 
         Submit(event);
-        return true;
+        return !forward;
     }
 
 }

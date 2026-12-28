@@ -63,7 +63,7 @@ namespace ams::switch2::log {
 
         std::scoped_lock lk(g_lock);
 
-        char line[0x180];
+        char line[0x200];
         const s64 ms = os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
         int length = util::SNPrintf(line, sizeof(line), "[%6lld.%03lld] ", static_cast<long long>(ms / 1000), static_cast<long long>(ms % 1000));
 
@@ -78,7 +78,7 @@ namespace ams::switch2::log {
     }
 
     void WriteHex(const char *label, const void *data, size_t size) {
-        constexpr size_t MaxBytes = 0x60;
+        constexpr size_t MaxBytes = 0x80;
         char hex[MaxBytes * 2 + 1] = {};
         const u8 *bytes = static_cast<const u8 *>(data);
         for (size_t i = 0; i < std::min(size, MaxBytes); ++i) {

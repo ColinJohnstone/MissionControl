@@ -28,6 +28,7 @@
 #include "bluetooth_mitm/bluetooth/bluetooth_hid_report.hpp"
 #include "bluetooth_mitm/bluetooth/bluetooth_ble.hpp"
 #include "usb/mc_usb_handler.hpp"
+#include "switch2/switch2_manager.hpp"
 
 namespace ams::mitm {
 
@@ -127,6 +128,7 @@ namespace ams::mitm {
 
         // Launch additional modules
         ams::usb::Launch();
+        ams::switch2::Launch();
 
         // Wait for initialisation thread to terminate
         os::WaitThread(&init_thread);

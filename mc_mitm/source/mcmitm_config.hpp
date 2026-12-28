@@ -41,6 +41,11 @@ namespace ams::mitm {
             int dualsense_vibration_intensity;
             int dualsense_adaptive_trigger_travel;
         } misc;
+
+        struct {
+            bool enable;
+            bool enable_log;
+        } switch2;
     };
 
     void LoadConfiguration();

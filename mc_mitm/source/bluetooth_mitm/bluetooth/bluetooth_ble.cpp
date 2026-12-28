@@ -15,6 +15,7 @@
  */
 #include "bluetooth_ble.hpp"
 #include "../btdrv_mitm_flags.hpp"
+#include "../../switch2/switch2_manager.hpp"
 
 namespace ams::bluetooth::ble {
 
@@ -72,6 +73,11 @@ namespace ams::bluetooth::ble {
         {
             std::scoped_lock lk(g_event_data_lock);
             R_ABORT_UNLESS(btdrvGetBleManagedEventInfo(&g_event_info, sizeof(bluetooth::BleEventInfo), &g_current_event_type));
+        }
+
+        // Events belonging to Switch 2 controllers are handled internally, the system must not see them
+        if (switch2::HandleBleEvent(g_current_event_type, &g_event_info)) {
+            return;
         }
 
         if (!g_redirect_ble_events) {

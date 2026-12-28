@@ -1,0 +1,33 @@
+/*
+ * Copyright (c) 2020-2026 ndeadly
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+#pragma once
+#include <switch.h>
+#include <stratosphere.hpp>
+#include "../bluetooth_mitm/bluetooth/bluetooth_types.hpp"
+
+/* Support for Switch 2 controllers (Pro Controller 2, Joy-Con 2) over Bluetooth LE. */
+/* The controllers are driven directly through btdrv's GATT client and presented to the system as hid:dbg virtual controllers. */
+namespace ams::switch2 {
+
+    void Launch();
+
+    /* Called from the Bluetooth core event thread when the console starts or stops searching for controllers. */
+    void NotifyInquiryStatus(bool started);
+
+    /* Called from the Bluetooth core event thread for every BLE event. Returns true if the event was ours and must not reach btm. */
+    bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
+
+}

@@ -1,0 +1,1026 @@
+/*
+ * Copyright (c) 2020-2026 ndeadly
+ *
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms and conditions of the GNU General Public License,
+ * version 2, as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
+ * more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+#include "switch2_manager.hpp"
+#include "switch2_protocol.hpp"
+#include "switch2_log.hpp"
+#include "../mcmitm_config.hpp"
+#include "../mcmitm_initialization.hpp"
+#include "../utils.hpp"
+#include "../bluetooth_mitm/bluetooth/bluetooth_core.hpp"
+#include "../bluetooth_mitm/bluetooth/bluetooth_ble.hpp"
+#include <cstring>
+
+namespace ams::switch2 {
+
+    using namespace protocol;
+
+    namespace {
+
+        constexpr s32 ThreadPriority = -7;
+        constexpr size_t ThreadStackSize = 0x4000;
+        alignas(os::ThreadStackAlignment) constinit u8 g_thread_stack[ThreadStackSize];
+        constinit os::ThreadType g_thread;
+
+        alignas(os::MemoryPageSize) constinit u8 g_hdls_work_buffer[os::MemoryPageSize];
+        constinit HiddbgHdlsSessionId g_hdls_session;
+        constinit bool g_hdls_ready = false;
+
+        constexpr size_t MaxControllers       = 4;
+        constexpr u8     InvalidClientIf      = 0xff;
+        constexpr u16    AttMtu               = 0x200;
+        constexpr s64    TickIntervalMs       = 50;
+        constexpr s64    ScanLingerMs         = 15'000;  /* keep looking for a while after the console's own search ends */
+        constexpr s64    RegisterTimeoutMs    = 3'000;
+        constexpr s64    ConnectTimeoutMs     = 12'000;
+        constexpr s64    DiscoveryTimeoutMs   = 12'000;
+        constexpr s64    DiscoveryIntervalMs  = 250;
+        constexpr s64    StepTimeoutMs        = 700;
+        constexpr int    StepAttempts         = 3;
+
+        /* Arbitrary UUID identifying us as a GATT client. */
+        constexpr Uuid128 ClientUuid = {{ 0x6d,0x63,0x2e,0x73,0x77,0x69,0x74,0x63,0x68,0x32,0x2e,0x62,0x6c,0x65,0x00,0x01 }};
+
+        /* Events are copied off the Bluetooth thread into this queue, so nothing slow ever runs there. */
+        enum class Characteristic : u8 { None, Input, Response, Other };
+
+        struct Event {
+            bluetooth::BleEventType type;
+            u32 result;
+            u32 conn_id;
+            u8 status;
+            u8 client_if;
+            u8 op_type;
+            Characteristic characteristic;
+            u16 value;     /* product id, mtu or disconnect reason */
+            u16 size;
+            bluetooth::Address address;
+            u8 data[0x80];
+        };
+
+        class EventQueue {
+            private:
+                static constexpr size_t Capacity = 32;
+                os::SdkMutex m_lock;
+                Event m_events[Capacity] = {};
+                size_t m_head = 0, m_count = 0;
+                u32 m_dropped = 0;
+            public:
+                void Push(const Event &event) {
+                    std::scoped_lock lk(m_lock);
+                    /* Leave room for control events when input reports are arriving faster than they're handled. */
+                    const size_t limit = event.characteristic == Characteristic::Input ? Capacity - 8 : Capacity;
+                    if (m_count >= limit) {
+                        ++m_dropped;
+                        return;
+                    }
+                    m_events[(m_head + m_count++) % Capacity] = event;
+                }
+
+                bool Pop(Event *out) {
+                    std::scoped_lock lk(m_lock);
+                    if (m_count == 0) {
+                        return false;
+                    }
+                    *out = m_events[m_head];
+                    m_head = (m_head + 1) % Capacity;
+                    --m_count;
+                    return true;
+                }
+
+                u32 TakeDropped() {
+                    std::scoped_lock lk(m_lock);
+                    return std::exchange(m_dropped, 0);
+                }
+        };
+
+        constinit EventQueue g_queue;
+        os::Event g_wake_event(os::EventClearMode_AutoClear);
+
+        /* State shared with the Bluetooth thread, used to decide which events belong to us. */
+        constinit std::atomic<bool> g_launched     = false;
+        constinit std::atomic<bool> g_registering  = false;
+        constinit std::atomic<bool> g_scanning     = false;
+        constinit std::atomic<u8>   g_client_if    = InvalidClientIf;
+        constinit std::atomic<bool> g_inquiry      = false;
+        constinit std::atomic<bool> g_inquiry_seen = false;
+
+        constexpr u32 InvalidConnId = 0xffffffff;
+        constinit std::atomic<u32> g_conn_ids[MaxControllers] = { InvalidConnId, InvalidConnId, InvalidConnId, InvalidConnId };
+
+        /* Set on the Bluetooth thread the moment a connection opens, since related events can follow before our own thread has run. */
+        constinit std::atomic<u32> g_pending_conn_id = InvalidConnId;
+
+        /* Trailing scan events can still arrive shortly after a scan was stopped. */
+        constinit std::atomic<s64> g_scan_events_until = 0;
+
+        constinit std::atomic<u32> g_connect_timeouts = 0;
+
+        bool IsOurConnection(u32 conn_id) {
+            if (conn_id != InvalidConnId && g_pending_conn_id == conn_id) {
+                return true;
+            }
+            for (const auto &id : g_conn_ids) {
+                if (conn_id != InvalidConnId && id == conn_id) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /* Byte order of 128-bit UUIDs on this system. Worked out when the first controller is discovered. */
+        constinit bool g_uuid_little_endian = true;
+
+        BtdrvGattAttributeUuid MakeUuid(const Uuid128 &uuid, bool little_endian) {
+            BtdrvGattAttributeUuid out = {};
+            out.size = sizeof(uuid.b);
+            for (size_t i = 0; i < sizeof(uuid.b); ++i) {
+                out.uuid[i] = little_endian ? uuid.b[sizeof(uuid.b) - 1 - i] : uuid.b[i];
+            }
+            return out;
+        }
+
+        BtdrvGattId MakeGattId(const Uuid128 &uuid) {
+            BtdrvGattId out = {};
+            out.uuid = MakeUuid(uuid, g_uuid_little_endian);
+            return out;
+        }
+
+        BtdrvGattId MakeCccdId() {
+            BtdrvGattId out = {};
+            out.uuid.size = 2;
+            out.uuid.uuid[0] = 0x02;
+            out.uuid.uuid[1] = 0x29;
+            return out;
+        }
+
+        s64 NowMs() {
+            return os::GetSystemTick().ToTimeSpan().GetMilliSeconds();
+        }
+
+        const char *GetProductName(u16 pid) {
+            switch (pid) {
+                case ProductIdJoyCon2Left:    return "Joy-Con 2 (L)";
+                case ProductIdJoyCon2Right:   return "Joy-Con 2 (R)";
+                case ProductIdProController2: return "Pro Controller 2";
+                default:                      return "Unknown";
+            }
+        }
+
+        enum class Step : u8 {
+            Idle,
+            Connecting,
+            ConfigureMtu,
+            Discover,
+            SubscribeResponse,
+            SubscribeExtResponse,
+            ReadFactoryInfo,
+            ReadPrimaryCalibration,
+            ReadSecondaryCalibration,
+            ReadUserCalibration,
+            SetLeds,
+            SetFeatureMask,
+            EnableFeatures,
+            SubscribeInput,
+            Running,
+        };
+
+        constexpr const char *StepNames[] = {
+            "Idle", "Connecting", "ConfigureMtu", "Discover", "SubscribeResponse", "SubscribeExtResponse", "ReadFactoryInfo",
+            "ReadPrimaryCalibration", "ReadSecondaryCalibration", "ReadUserCalibration", "SetLeds", "SetFeatureMask", "EnableFeatures", "SubscribeInput", "Running",
+        };
+
+        Result EnsureHdls() {
+            if (!g_hdls_ready) {
+                R_TRY(hiddbgInitialize());
+                ON_RESULT_FAILURE { hiddbgExit(); };
+                R_TRY(hiddbgAttachHdlsWorkBuffer(&g_hdls_session, g_hdls_work_buffer, sizeof(g_hdls_work_buffer)));
+                g_hdls_ready = true;
+            }
+            R_SUCCEED();
+        }
+
+        class Controller {
+            private:
+                size_t m_index = 0;
+                Step m_step = Step::Idle;
+                int m_attempts = 0;
+                s64 m_step_start = 0, m_deadline = 0, m_next_probe = 0;
+                int m_probes = 0;
+
+                bluetooth::Address m_address = {};
+                u16 m_pid = 0;
+                u32 m_conn_id = InvalidConnId;
+
+                StickCalibration m_left_calibration = DefaultStickCalibration, m_right_calibration = DefaultStickCalibration;
+                u32 m_body_color = 0xff232323, m_button_color = 0xffa0a0a0, m_grip_color = 0xff323232;
+
+                bool m_attached = false;
+                HiddbgHdlsHandle m_handle = {};
+                u32 m_report_count = 0, m_last_buttons = 0;
+                Result m_last_state_result = ResultSuccess();
+
+            public:
+                constexpr Controller() = default;
+
+                void SetIndex(size_t index) { m_index = index; }
+                bool IsIdle() const { return m_step == Step::Idle; }
+                bool IsSettingUp() const { return m_step != Step::Idle && m_step != Step::Running; }
+                bool IsConnection(u32 conn_id) const { return !this->IsIdle() && m_conn_id == conn_id && conn_id != InvalidConnId; }
+                bool IsConnecting(const bluetooth::Address &address) const { return m_step == Step::Connecting && utils::BluetoothAddressCompare(m_address, address); }
+                bool HasAddress(const bluetooth::Address &address) const { return !this->IsIdle() && utils::BluetoothAddressCompare(m_address, address); }
+
+                bool Connect(const bluetooth::Address &address, u16 pid) {
+                    const size_t index = m_index;
+                    *this = Controller();
+                    m_index   = index;
+                    m_address = address;
+                    m_pid     = pid;
+
+                    /* 15ms, no latency, 3s supervision timeout. */
+                    const BtdrvBleConnectionParameter param = { .min_conn_interval = 12, .max_conn_interval = 12, .min_ce_length = 0, .max_ce_length = 0, .slave_latency = 0, .supervision_tout = 300 };
+                    const Result param_result = btdrvSetBleConnectionParameter(address, &param, true);
+
+                    const Result rc = btdrvConnectGattServer(g_client_if, address, true, 0);
+                    log::Write("[%zu] connecting to %s: params=0x%x connect=0x%x", m_index, GetProductName(pid), param_result.GetValue(), rc.GetValue());
+                    if (R_FAILED(rc)) {
+                        return false;
+                    }
+
+                    this->EnterStep(Step::Connecting, ConnectTimeoutMs);
+                    return true;
+                }
+
+                void OnConnected(u32 conn_id) {
+                    m_conn_id = conn_id;
+                    g_conn_ids[m_index] = conn_id;
+                    g_pending_conn_id = InvalidConnId;
+                    g_connect_timeouts = 0;
+                    log::Write("[%zu] connected, conn_id=%u", m_index, conn_id);
+                    this->Begin(Step::ConfigureMtu);
+                }
+
+                void OnDisconnected(u16 reason) {
+                    log::Write("[%zu] disconnected during %s, reason=0x%x, reports=%u", m_index, StepNames[static_cast<u8>(m_step)], reason, m_report_count);
+                    this->Reset();
+                }
+
+                void Reset() {
+                    if (m_attached) {
+                        const Result rc = hiddbgDetachHdlsVirtualDevice(m_handle);
+                        log::Write("[%zu] detach virtual controller: 0x%x", m_index, rc.GetValue());
+                        m_attached = false;
+                    }
+                    g_conn_ids[m_index] = InvalidConnId;
+                    m_conn_id = InvalidConnId;
+                    m_step = Step::Idle;
+                }
+
+                void Abort(const char *reason) {
+                    log::Write("[%zu] giving up: %s", m_index, reason);
+                    if (m_conn_id != InvalidConnId) {
+                        static_cast<void>(btdrvDisconnectGattServer(m_conn_id));
+                    } else {
+                        static_cast<void>(btdrvCancelConnectGattServer(g_client_if, m_address, true));
+                    }
+                    this->Reset();
+                }
+
+                void OnMtuConfigured(u16 mtu) {
+                    log::Write("[%zu] mtu=%u", m_index, mtu);
+                    if (m_step == Step::ConfigureMtu) {
+                        this->Advance();
+                    }
+                }
+
+                void OnDescriptorWritten(u32 result) {
+                    if (this->IsSubscribeStep()) {
+                        log::Write("[%zu] %s: descriptor written, result=0x%x", m_index, StepNames[static_cast<u8>(m_step)], result);
+                        /* The input subscription is only complete once a report has actually arrived. */
+                        if (m_step != Step::SubscribeInput) {
+                            this->Advance();
+                        }
+                    }
+                }
+
+                void OnResponse(const u8 *data, size_t size) {
+                    Response response;
+                    if (!ParseResponse(data, size, &response)) {
+                        log::WriteHex("unrecognised response", data, size);
+                        return;
+                    }
+
+                    u32 address = 0; const u8 *memory = nullptr; size_t memory_size = 0;
+                    const bool is_memory = ParseMemoryRead(response, &address, &memory, &memory_size);
+
+                    bool expected = false;
+                    switch (m_step) {
+                        case Step::ReadFactoryInfo:          expected = is_memory && address == MemoryFactoryInfo; break;
+                        case Step::ReadPrimaryCalibration:   expected = is_memory && address == MemoryPrimaryCalibration; break;
+                        case Step::ReadSecondaryCalibration: expected = is_memory && address == MemorySecondaryCalibration; break;
+                        case Step::ReadUserCalibration:      expected = is_memory && address == MemoryUserCalibration; break;
+                        case Step::SetLeds:                  expected = response.command == CommandLed; break;
+                        case Step::SetFeatureMask:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureMask; break;
+                        case Step::EnableFeatures:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureEnable; break;
+                        default: break;
+                    }
+
+                    if (!expected) {
+                        return;
+                    }
+                    if (is_memory) {
+                        this->HandleMemory(address, memory, memory_size);
+                    }
+                    this->Advance();
+                }
+
+                void OnInput(const u8 *data, size_t size) {
+                    InputReport report;
+                    if (!ParseInputReport05(data, size, &report)) {
+                        if (m_report_count == 0) {
+                            log::WriteHex("short input report", data, size);
+                        }
+                        return;
+                    }
+
+                    if (m_report_count++ == 0) {
+                        log::WriteHex("first input report", data, size);
+                        if (m_step == Step::SubscribeInput) {
+                            this->Begin(Step::Running);
+                        }
+                    }
+
+                    if (report.buttons != m_last_buttons) {
+                        /* Only the first few presses are logged; that's enough to verify the mapping. */
+                        if (m_logged_presses < 40) {
+                            ++m_logged_presses;
+                            log::Write("[%zu] buttons=%08x left=%03x,%03x right=%03x,%03x battery=%umV", m_index, report.buttons, report.left.x, report.left.y, report.right.x, report.right.y, report.battery_mv);
+                        }
+                        m_last_buttons = report.buttons;
+                    }
+
+                    if (m_attached) {
+                        this->UpdateState(report);
+                    }
+                }
+
+                void Tick(s64 now) {
+                    if (m_step == Step::Idle || m_step == Step::Running) {
+                        return;
+                    }
+
+                    if (m_step == Step::Discover) {
+                        if (now >= m_next_probe) {
+                            this->Probe(now);
+                        }
+                        if (m_step == Step::Discover && now >= m_deadline) {
+                            this->Abort("the controller's services never showed up");
+                        }
+                        return;
+                    }
+
+                    if (now < m_deadline) {
+                        return;
+                    }
+
+                    if (m_step == Step::Connecting) {
+                        ++g_connect_timeouts;
+                        this->Abort("connection timed out");
+                    } else if (m_attempts < StepAttempts) {
+                        log::Write("[%zu] %s: no answer, retrying", m_index, StepNames[static_cast<u8>(m_step)]);
+                        this->Issue();
+                    } else if (m_step == Step::SubscribeInput) {
+                        this->Abort("no input reports arrived");
+                    } else {
+                        /* Everything else only affects calibration, colours or lights, so carry on without it. */
+                        log::Write("[%zu] %s: no answer, skipping", m_index, StepNames[static_cast<u8>(m_step)]);
+                        this->Advance();
+                    }
+                }
+
+            private:
+                u32 m_logged_presses = 0;
+
+                bool IsSubscribeStep() const {
+                    return m_step == Step::SubscribeResponse || m_step == Step::SubscribeExtResponse || m_step == Step::SubscribeInput;
+                }
+
+                void EnterStep(Step step, s64 timeout_ms) {
+                    m_step       = step;
+                    m_attempts   = 0;
+                    m_step_start = NowMs();
+                    m_deadline   = m_step_start + timeout_ms;
+                }
+
+                void Advance() {
+                    Step next = static_cast<Step>(static_cast<u8>(m_step) + 1);
+                    if (next == Step::ReadSecondaryCalibration && m_pid != ProductIdProController2) {
+                        next = Step::ReadUserCalibration;
+                    }
+                    this->Begin(next);
+                }
+
+                void Begin(Step step) {
+                    this->EnterStep(step, step == Step::Discover ? DiscoveryTimeoutMs : StepTimeoutMs);
+                    log::Write("[%zu] -> %s", m_index, StepNames[static_cast<u8>(step)]);
+                    if (step == Step::Discover) {
+                        m_probes = 0;
+                        m_next_probe = m_step_start;
+                    } else if (step == Step::Running) {
+                        this->Attach();
+                    } else {
+                        this->Issue();
+                    }
+                }
+
+                void Issue() {
+                    ++m_attempts;
+                    m_deadline = NowMs() + (m_step == Step::SubscribeInput ? 3 * StepTimeoutMs : StepTimeoutMs);
+
+                    u8 command[MaxCommandSize];
+                    size_t size = 0;
+                    Result rc = ResultSuccess();
+
+                    switch (m_step) {
+                        case Step::ConfigureMtu:             rc = btdrvConfigureAttMtu(m_conn_id, AttMtu); break;
+                        case Step::SubscribeResponse:        rc = this->Subscribe(ResponseUuid); break;
+                        case Step::SubscribeExtResponse:     rc = this->Subscribe(GetExtResponseUuid(m_pid)); break;
+                        case Step::SubscribeInput:           rc = this->Subscribe(InputReport05Uuid); break;
+                        case Step::ReadFactoryInfo:          size = BuildMemoryRead(command, MemoryFactoryInfo, MemoryReadSize); break;
+                        case Step::ReadPrimaryCalibration:   size = BuildMemoryRead(command, MemoryPrimaryCalibration, MemoryReadSize); break;
+                        case Step::ReadSecondaryCalibration: size = BuildMemoryRead(command, MemorySecondaryCalibration, MemoryReadSize); break;
+                        case Step::ReadUserCalibration:      size = BuildMemoryRead(command, MemoryUserCalibration, MemoryReadSize); break;
+                        case Step::SetLeds:                  size = BuildSetLeds(command, 1u << m_index); break;
+                        case Step::SetFeatureMask:           size = BuildFeatureCommand(command, SubcommandFeatureMask, FeatureButtons | FeatureSticks); break;
+                        case Step::EnableFeatures:           size = BuildFeatureCommand(command, SubcommandFeatureEnable, FeatureButtons | FeatureSticks); break;
+                        default: return;
+                    }
+
+                    if (size) {
+                        const BtdrvGattId service = MakeGattId(ServiceUuid), characteristic = MakeGattId(CommandUuid);
+                        rc = btdrvWriteGattCharacteristic(m_conn_id, true, &service, &characteristic, command, size, 0, false);
+                    }
+                    if (R_FAILED(rc)) {
+                        log::Write("[%zu] %s: request failed 0x%x", m_index, StepNames[static_cast<u8>(m_step)], rc.GetValue());
+                    }
+                }
+
+                Result Subscribe(const Uuid128 &uuid) {
+                    const BtdrvGattId service = MakeGattId(ServiceUuid), characteristic = MakeGattId(uuid);
+                    R_TRY(btdrvRegisterGattNotification(m_conn_id, true, &service, &characteristic));
+
+                    const BtdrvGattId descriptor = MakeCccdId();
+                    const u8 enable[2] = { 0x01, 0x00 };
+                    R_RETURN(btdrvWriteGattDescriptor(m_conn_id, true, &service, &characteristic, &descriptor, enable, sizeof(enable), 0));
+                }
+
+                /* Service discovery has no completion event we can rely on, so ask for the characteristic we need until it's there. */
+                void Probe(s64 now) {
+                    m_next_probe = now + DiscoveryIntervalMs;
+                    ++m_probes;
+
+                    Result rc = ResultSuccess();
+                    for (const bool little_endian : { true, false }) {
+                        BtdrvGattId service = {}, found = {};
+                        u8 property = 0;
+                        service.uuid = MakeUuid(ServiceUuid, little_endian);
+                        const BtdrvGattAttributeUuid filter = MakeUuid(InputReport05Uuid, little_endian);
+                        rc = btdrvGetGattFirstCharacteristic(m_conn_id, &service, true, &filter, &property, &found);
+                        if (R_SUCCEEDED(rc) && UuidEquals(found.uuid.uuid, found.uuid.size, InputReport05Uuid)) {
+                            g_uuid_little_endian = little_endian;
+                            log::Write("[%zu] services found after %d tries, uuid order=%s, property=0x%x", m_index, m_probes, little_endian ? "little" : "big", property);
+                            this->Advance();
+                            return;
+                        }
+                    }
+
+                    /* Some system versions may only look when asked. */
+                    if (m_probes == 6) {
+                        const BtdrvGattAttributeUuid uuid = MakeUuid(ServiceUuid, true);
+                        const Result service_result = btdrvGetGattService(m_conn_id, &uuid);
+                        log::Write("[%zu] no services yet (0x%x), GetGattService=0x%x", m_index, rc.GetValue(), service_result.GetValue());
+                    } else if (m_probes == 16) {
+                        const Result attribute_result = btdrvGetGattAttribute(m_address, m_conn_id);
+                        log::Write("[%zu] no services yet (0x%x), GetGattAttribute=0x%x", m_index, rc.GetValue(), attribute_result.GetValue());
+                    }
+                }
+
+                void HandleMemory(u32 address, const u8 *data, size_t size) {
+                    const bool is_right_joycon = m_pid == ProductIdJoyCon2Right;
+                    StickCalibration &primary = is_right_joycon ? m_right_calibration : m_left_calibration;
+
+                    if (address == MemoryFactoryInfo && size >= FactoryInfoGripColor + 3) {
+                        const auto color = [&](size_t offset) -> u32 { return 0xff000000u | (data[offset + 2] << 16) | (data[offset + 1] << 8) | data[offset]; };
+                        m_body_color   = color(FactoryInfoBodyColor);
+                        m_button_color = color(FactoryInfoButtonColor);
+                        m_grip_color   = color(FactoryInfoGripColor);
+                    } else if (address == MemoryPrimaryCalibration && size >= FactoryCalibrationStick + 9) {
+                        const bool ok = ParseStickCalibration(data + FactoryCalibrationStick, &primary);
+                        log::Write("[%zu] primary stick calibration %s", m_index, ok ? "loaded" : "missing, using defaults");
+                    } else if (address == MemorySecondaryCalibration && size >= FactoryCalibrationStick + 9) {
+                        const bool ok = ParseStickCalibration(data + FactoryCalibrationStick, &m_right_calibration);
+                        log::Write("[%zu] secondary stick calibration %s", m_index, ok ? "loaded" : "missing, using defaults");
+                    } else if (address == MemoryUserCalibration) {
+                        const bool user_primary   = ParseUserStickCalibration(data, size, false, &primary);
+                        const bool user_secondary = m_pid == ProductIdProController2 && ParseUserStickCalibration(data, size, true, &m_right_calibration);
+                        log::Write("[%zu] user stick calibration: primary=%d secondary=%d", m_index, user_primary, user_secondary);
+                    }
+                }
+
+                void Attach() {
+                    Result rc = EnsureHdls();
+                    if (R_FAILED(rc)) {
+                        log::Write("[%zu] hid:dbg setup failed: 0x%x", m_index, rc.GetValue());
+                        this->Abort("couldn't create virtual controllers");
+                        return;
+                    }
+
+                    HiddbgHdlsDeviceInfo info = {};
+                    info.deviceType         = m_pid == ProductIdJoyCon2Left ? HidDeviceType_JoyLeft2 : m_pid == ProductIdJoyCon2Right ? HidDeviceType_JoyRight1 : HidDeviceType_FullKey3;
+                    info.npadInterfaceType  = HidNpadInterfaceType_Bluetooth;
+                    info.singleColorBody    = m_body_color;
+                    info.singleColorButtons = m_button_color;
+                    info.colorLeftGrip      = m_grip_color;
+                    info.colorRightGrip     = m_grip_color;
+
+                    rc = hiddbgAttachHdlsVirtualDevice(&m_handle, &info);
+                    log::Write("[%zu] attach virtual controller: 0x%x", m_index, rc.GetValue());
+                    if (R_FAILED(rc)) {
+                        this->Abort("couldn't create virtual controller");
+                        return;
+                    }
+                    m_attached = true;
+                }
+
+                void UpdateState(const InputReport &report) {
+                    struct Mapping { u32 from; u64 to; };
+                    static constexpr Mapping Mappings[] = {
+                        { Button_A,       HidNpadButton_A       }, { Button_B,       HidNpadButton_B       },
+                        { Button_X,       HidNpadButton_X       }, { Button_Y,       HidNpadButton_Y       },
+                        { Button_StickL,  HidNpadButton_StickL  }, { Button_StickR,  HidNpadButton_StickR  },
+                        { Button_L,       HidNpadButton_L       }, { Button_R,       HidNpadButton_R       },
+                        { Button_ZL,      HidNpadButton_ZL      }, { Button_ZR,      HidNpadButton_ZR      },
+                        { Button_Plus,    HidNpadButton_Plus    }, { Button_Minus,   HidNpadButton_Minus   },
+                        { Button_Left,    HidNpadButton_Left    }, { Button_Up,      HidNpadButton_Up      },
+                        { Button_Right,   HidNpadButton_Right   }, { Button_Down,    HidNpadButton_Down    },
+                        { Button_LeftSL,  HidNpadButton_LeftSL  }, { Button_LeftSR,  HidNpadButton_LeftSR  },
+                        { Button_RightSL, HidNpadButton_RightSL }, { Button_RightSR, HidNpadButton_RightSR },
+                        { Button_Home,    HiddbgNpadButton_Home }, { Button_Capture, HiddbgNpadButton_Capture },
+                    };
+
+                    HiddbgHdlsState state = {};
+                    for (const auto &mapping : Mappings) {
+                        if (report.buttons & mapping.from) {
+                            state.buttons |= mapping.to;
+                        }
+                    }
+
+                    if (m_pid != ProductIdJoyCon2Right) {
+                        const Stick stick = NormalizeStick(report.left, m_left_calibration);
+                        state.analog_stick_l = { stick.x, stick.y };
+                    }
+                    if (m_pid != ProductIdJoyCon2Left) {
+                        const Stick stick = NormalizeStick(report.right, m_right_calibration);
+                        state.analog_stick_r = { stick.x, stick.y };
+                    }
+                    state.battery_level = BatteryLevelFromMillivolts(report.battery_mv);
+
+                    const Result rc = hiddbgSetHdlsState(m_handle, &state);
+                    if (rc.GetValue() != m_last_state_result.GetValue()) {
+                        log::Write("[%zu] set state: 0x%x", m_index, rc.GetValue());
+                        m_last_state_result = rc;
+                    }
+                }
+        };
+
+        constinit Controller g_controllers[MaxControllers];
+
+        class Manager {
+            private:
+                bool m_data_path_registered = false;
+                s64 m_register_deadline = 0;
+                s64 m_retry_after = 0;
+                s64 m_scan_until = 0;
+                u32 m_scan_results = 0;
+
+            public:
+                void Tick() {
+                    const s64 now = NowMs();
+
+                    if (g_inquiry_seen.exchange(false)) {
+                        log::Write("console started searching for controllers");
+                    }
+                    if (g_inquiry) {
+                        m_scan_until = now + ScanLingerMs;
+                    }
+
+                    for (auto &controller : g_controllers) {
+                        controller.Tick(now);
+                    }
+
+                    if (const u32 dropped = g_queue.TakeDropped(); dropped > 0) {
+                        log::Write("dropped %u events", dropped);
+                    }
+
+                    if (g_registering && now >= m_register_deadline) {
+                        log::Write("GATT client registration timed out");
+                        g_registering = false;
+                        m_retry_after = now + RegisterTimeoutMs;
+                    }
+
+                    /* Sleep mode may have silently invalidated our registration, so start over if connecting keeps failing. */
+                    if (g_connect_timeouts >= 2 && g_client_if != InvalidClientIf) {
+                        const Result rc = btdrvUnregisterGattClient(g_client_if);
+                        log::Write("repeated connection timeouts, registering again: 0x%x", rc.GetValue());
+                        g_client_if = InvalidClientIf;
+                        g_connect_timeouts = 0;
+                    }
+
+                    const bool want_scan = now < m_scan_until && this->CanConnect();
+                    if (want_scan && !g_scanning && now >= m_retry_after) {
+                        if (g_client_if == InvalidClientIf) {
+                            if (!g_registering) {
+                                this->Register(now);
+                            }
+                        } else {
+                            this->StartScan(now);
+                        }
+                    } else if (!want_scan && g_scanning) {
+                        this->StopScan();
+                    }
+                }
+
+                void HandleEvent(const Event &event) {
+                    switch (event.type) {
+                        case BtdrvBleEventType_ClientRegistration:
+                            log::Write("GATT client registered: result=0x%x status=%u client_if=%u", event.result, event.status, event.client_if);
+                            break;
+
+                        case BtdrvBleEventType_ScanResult:
+                            this->HandleScanResult(event);
+                            break;
+
+                        case BtdrvBleEventType_ClientConnection:
+                            this->HandleConnection(event);
+                            break;
+
+                        case BtdrvBleEventType_ClientConfigureMtu:
+                            if (auto *controller = Find(event.conn_id)) {
+                                controller->OnMtuConfigured(event.value);
+                            }
+                            break;
+
+                        case BtdrvBleEventType_ClientNotify:
+                            if (auto *controller = Find(event.conn_id)) {
+                                this->HandleNotify(controller, event);
+                            }
+                            break;
+
+                        default:
+                            log::Write("event type=%u result=0x%x conn_id=%u value=0x%x", static_cast<u32>(event.type), event.result, event.conn_id, event.value);
+                            break;
+                    }
+                }
+
+            private:
+                static Controller *Find(u32 conn_id) {
+                    for (auto &controller : g_controllers) {
+                        if (controller.IsConnection(conn_id)) {
+                            return &controller;
+                        }
+                    }
+                    return nullptr;
+                }
+
+                /* One controller is set up at a time, which keeps the radio and the log readable. */
+                static bool CanConnect() {
+                    bool has_free_slot = false;
+                    for (const auto &controller : g_controllers) {
+                        if (controller.IsSettingUp()) {
+                            return false;
+                        }
+                        has_free_slot = has_free_slot || controller.IsIdle();
+                    }
+                    return has_free_slot;
+                }
+
+                void Register(s64 now) {
+                    if (!m_data_path_registered) {
+                        /* Notifications for a service are only delivered once it's assigned to an event path. */
+                        const BtdrvGattAttributeUuid little = MakeUuid(ServiceUuid, true), big = MakeUuid(ServiceUuid, false);
+                        const Result little_result = btdrvRegisterGattManagedDataPath(&little);
+                        const Result big_result    = btdrvRegisterGattManagedDataPath(&big);
+                        log::Write("register data path: 0x%x 0x%x", little_result.GetValue(), big_result.GetValue());
+                        m_data_path_registered = R_SUCCEEDED(little_result) || R_SUCCEEDED(big_result);
+                    }
+
+                    g_registering = true;
+                    m_register_deadline = now + RegisterTimeoutMs;
+
+                    const BtdrvGattAttributeUuid uuid = MakeUuid(ClientUuid, true);
+                    const Result rc = btdrvRegisterGattClient(&uuid);
+                    log::Write("register GATT client: 0x%x", rc.GetValue());
+                    if (R_FAILED(rc)) {
+                        g_registering = false;
+                        m_retry_after = now + RegisterTimeoutMs;
+                    }
+                }
+
+                void StartScan(s64 now) {
+                    m_scan_results = 0;
+                    g_scanning = true;
+                    const Result filter_result = btdrvEnableBleScanFilter(false);
+                    const Result rc = btdrvStartBleScan();
+                    log::Write("start scan: filter=0x%x scan=0x%x", filter_result.GetValue(), rc.GetValue());
+                    if (R_FAILED(rc)) {
+                        g_scanning = false;
+                        m_retry_after = now + 2'000;
+                    }
+                }
+
+                void StopScan() {
+                    g_scan_events_until = NowMs() + 2'000;
+                    const Result rc = btdrvStopBleScan();
+                    g_scanning = false;
+                    log::Write("stop scan: 0x%x, %u matching advertisements", rc.GetValue(), m_scan_results);
+                }
+
+                void HandleScanResult(const Event &event) {
+                    const bool pairing = event.data[0] != 0;
+                    if (m_scan_results++ < 5) {
+                        log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : "looking for another console (hold its sync button)");
+                    }
+                    if (!g_scanning || !pairing || !CanConnect()) {
+                        return;
+                    }
+
+                    Controller *slot = nullptr;
+                    for (auto &controller : g_controllers) {
+                        if (controller.HasAddress(event.address)) {
+                            return;
+                        }
+                        if (slot == nullptr && controller.IsIdle()) {
+                            slot = &controller;
+                        }
+                    }
+
+                    this->StopScan();
+                    if (slot != nullptr && !slot->Connect(event.address, event.value)) {
+                        /* The registration doesn't survive the radio being turned off, for example by sleep mode. */
+                        g_client_if = InvalidClientIf;
+                        m_retry_after = NowMs() + 1'000;
+                    }
+                }
+
+                void HandleConnection(const Event &event) {
+                    log::Write("connection event: result=0x%x status=%u conn_id=%u reason=0x%x", event.result, event.status, event.conn_id, event.value);
+
+                    if (event.status == 0 && event.result == 0) {
+                        for (auto &controller : g_controllers) {
+                            if (controller.IsConnecting(event.address)) {
+                                controller.OnConnected(event.conn_id);
+                                return;
+                            }
+                        }
+                        /* We already gave up on this one. */
+                        static_cast<void>(btdrvDisconnectGattServer(event.conn_id));
+                        return;
+                    }
+
+                    for (auto &controller : g_controllers) {
+                        if (controller.IsConnection(event.conn_id) || controller.IsConnecting(event.address)) {
+                            controller.OnDisconnected(event.value);
+                            return;
+                        }
+                    }
+                }
+
+                void HandleNotify(Controller *controller, const Event &event) {
+                    switch (event.op_type) {
+                        case BtdrvGattOperationType_Notification:
+                        case BtdrvGattOperationType_Indication:
+                            if (event.characteristic == Characteristic::Input) {
+                                controller->OnInput(event.data, event.size);
+                            } else if (event.characteristic == Characteristic::Response) {
+                                controller->OnResponse(event.data, event.size);
+                            }
+                            break;
+                        case BtdrvGattOperationType_DescriptorWrite:
+                            controller->OnDescriptorWritten(event.result);
+                            break;
+                        default:
+                            if (event.result != 0) {
+                                log::Write("GATT operation %u failed: 0x%x", event.op_type, event.result);
+                            }
+                            break;
+                    }
+                }
+        };
+
+        constinit Manager g_manager;
+
+        void ThreadFunc(void *) {
+            /* btdrv must be up and running before we can use it. */
+            mitm::WaitInitialized();
+            bluetooth::ble::WaitInitialized();
+
+            log::Write("---- Switch 2 controller support started, system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+
+            for (size_t i = 0; i < MaxControllers; ++i) {
+                g_controllers[i].SetIndex(i);
+            }
+
+            static constinit Event s_event = {};
+            for (;;) {
+                g_wake_event.TimedWait(TimeSpan::FromMilliSeconds(TickIntervalMs));
+                while (g_queue.Pop(&s_event)) {
+                    g_manager.HandleEvent(s_event);
+                }
+                g_manager.Tick();
+            }
+        }
+
+        Characteristic IdentifyCharacteristic(const BtdrvGattAttributeUuid &uuid) {
+            if (UuidEquals(uuid.uuid, uuid.size, InputReport05Uuid)) {
+                return Characteristic::Input;
+            }
+            for (const auto &reference : { ResponseUuid, ExtResponseUuidPro, ExtResponseUuidL, ExtResponseUuidR }) {
+                if (UuidEquals(uuid.uuid, uuid.size, reference)) {
+                    return Characteristic::Response;
+                }
+            }
+            return Characteristic::Other;
+        }
+
+        void Submit(const Event &event) {
+            g_queue.Push(event);
+            g_wake_event.Signal();
+        }
+
+    }
+
+    void Launch() {
+        if (!mitm::GetGlobalConfig()->switch2.enable || hos::GetVersion() < hos::Version_9_0_0) {
+            return;
+        }
+
+        /* This is an optional feature, so never take the system down if it can't start. */
+        if (R_FAILED(os::CreateThread(&g_thread, ThreadFunc, nullptr, g_thread_stack, ThreadStackSize, ThreadPriority))) {
+            return;
+        }
+        os::SetThreadNamePointer(&g_thread, "mc::Switch2Thread");
+        os::StartThread(&g_thread);
+        g_launched = true;
+    }
+
+    void NotifyInquiryStatus(bool started) {
+        if (!g_launched) {
+            return;
+        }
+        if (started && !g_inquiry) {
+            g_inquiry_seen = true;
+        }
+        g_inquiry = started;
+        g_wake_event.Signal();
+    }
+
+    bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info) {
+        if (!g_launched) {
+            return false;
+        }
+
+        Event event = {};
+        event.type = type;
+
+        switch (type) {
+            case BtdrvBleEventType_ClientRegistration:
+                if (!g_registering.exchange(false)) {
+                    return false;
+                }
+                event.result    = info->client_registration.result;
+                event.status    = info->client_registration.status;
+                event.client_if = info->client_registration.client_if;
+                if (event.result == 0) {
+                    g_client_if = event.client_if;
+                }
+                break;
+
+            case BtdrvBleEventType_ScanResult: {
+                if (!g_scanning) {
+                    return NowMs() < g_scan_events_until;
+                }
+                const auto &scan = info->scan_result;
+                bool found = false;
+                for (size_t i = 0; i < std::min<size_t>(scan.count, util::size(scan.ad_list)) && !found; ++i) {
+                    bool pairing = false;
+                    if (scan.ad_list[i].type == 0xff && ParseManufacturerData(scan.ad_list[i].data, sizeof(scan.ad_list[i].data), &event.value, &pairing)) {
+                        event.address = scan.address;
+                        event.data[0] = pairing;
+                        found = true;
+                    }
+                }
+                if (!found) {
+                    return true;
+                }
+                break;
+            }
+
+            case BtdrvBleEventType_ScanFilter:
+                return g_scanning || NowMs() < g_scan_events_until;
+
+            case BtdrvBleEventType_ClientConnection:
+                if (g_client_if == InvalidClientIf || info->client_connection.client_if != g_client_if) {
+                    return false;
+                }
+                event.result  = info->client_connection.result;
+                event.status  = info->client_connection.status;
+                event.conn_id = info->client_connection.conn_id;
+                event.address = info->client_connection.address;
+                event.value   = info->client_connection.reason;
+                if (event.result == 0 && event.status == 0) {
+                    g_pending_conn_id = event.conn_id;
+                }
+                break;
+
+            case BtdrvBleEventType_ConnectionUpdate:
+                if (!IsOurConnection(info->connection_update.conn_id)) {
+                    return false;
+                }
+                event.result  = info->connection_update.result;
+                event.conn_id = info->connection_update.conn_id;
+                event.value   = info->connection_update.conn_interval;
+                break;
+
+            case BtdrvBleEventType_PreferredConnectionParameters:
+                if (!IsOurConnection(info->preferred_connection_parameters.conn_id)) {
+                    return false;
+                }
+                event.conn_id = info->preferred_connection_parameters.conn_id;
+                event.value   = info->preferred_connection_parameters.max_conn_interval;
+                break;
+
+            case BtdrvBleEventType_ClientNotify: {
+                const auto &notify = info->client_notify;
+                if (!IsOurConnection(notify.conn_id)) {
+                    return false;
+                }
+                event.result         = notify.result;
+                event.conn_id        = notify.conn_id;
+                event.op_type        = notify.op_type;
+                event.characteristic = IdentifyCharacteristic(notify.char_uuid);
+                event.size           = std::min<size_t>(notify.size, sizeof(event.data));
+                std::memcpy(event.data, notify.data, event.size);
+                /* Descriptor writes on the input characteristic aren't input, so they mustn't be dropped as such. */
+                if (notify.op_type != BtdrvGattOperationType_Notification && event.characteristic == Characteristic::Input) {
+                    event.characteristic = Characteristic::Other;
+                }
+                break;
+            }
+
+            case BtdrvBleEventType_ClientCacheSave:
+                if (!IsOurConnection(info->client_cache_save.conn_id)) {
+                    return false;
+                }
+                event.result  = info->client_cache_save.result;
+                event.conn_id = info->client_cache_save.conn_id;
+                event.value   = info->client_cache_save.count;
+                break;
+
+            case BtdrvBleEventType_ClientCacheLoad:
+                if (!IsOurConnection(info->client_cache_load.conn_id)) {
+                    return false;
+                }
+                event.result  = info->client_cache_load.result;
+                event.conn_id = info->client_cache_load.conn_id;
+                break;
+
+            case BtdrvBleEventType_ClientConfigureMtu:
+                if (!IsOurConnection(info->client_configure_mtu.conn_id)) {
+                    return false;
+                }
+                event.result  = info->client_configure_mtu.result;
+                event.conn_id = info->client_configure_mtu.conn_id;
+                event.value   = info->client_configure_mtu.mtu;
+                break;
+
+            default:
+                return false;
+        }
+
+        Submit(event);
+        return true;
+    }
+
+}

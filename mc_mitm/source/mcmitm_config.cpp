@@ -40,6 +40,10 @@ namespace ams::mitm {
                 .dualsense_enable_player_leds = true,
                 .dualsense_vibration_intensity = 4,
                 .dualsense_adaptive_trigger_travel = 0
+            },
+            .switch2 = {
+                .enable = true,
+                .enable_log = true
             }
         };
 
@@ -116,6 +120,12 @@ namespace ams::mitm {
                     ParseInt(value, &config->misc.dualsense_vibration_intensity, 1, 8);
                 } else if (strcasecmp(name, "dualsense_adaptive_trigger_travel") == 0) {
                     ParseInt(value, &config->misc.dualsense_adaptive_trigger_travel, 0, 100);
+                }
+            } else if (strcasecmp(section, "switch2") == 0) {
+                if (strcasecmp(name, "enable") == 0) {
+                    ParseBoolean(value, &config->switch2.enable);
+                } else if (strcasecmp(name, "enable_log") == 0) {
+                    ParseBoolean(value, &config->switch2.enable_log);
                 }
             } else {
                 return 0;

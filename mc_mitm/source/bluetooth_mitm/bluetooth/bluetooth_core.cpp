@@ -17,6 +17,7 @@
 #include "../btdrv_ext.h"
 #include "../btdrv_mitm_flags.hpp"
 #include "../../controllers/controller_management.hpp"
+#include "../../switch2/switch2_manager.hpp"
 #include "../../utils.hpp"
 
 namespace ams::bluetooth::core {
@@ -198,6 +199,15 @@ namespace ams::bluetooth::core {
             g_custom_data_event.Signal();
             g_data_read_event.Wait();
             return;
+        }
+
+        // Look for Switch 2 controllers whenever the console is searching for controllers
+        if (hos::GetVersion() >= hos::Version_12_0_0) {
+            if (g_current_event_type == BtdrvEventType_InquiryStatus) {
+                switch2::NotifyInquiryStatus(g_event_info.inquiry_status.v12.status == BtdrvInquiryStatus_Started);
+            }
+        } else if (g_current_event_type == BtdrvEventTypeOld_InquiryStatus) {
+            switch2::NotifyInquiryStatus(g_event_info.inquiry_status.v1.status == BtdrvInquiryStatus_Started);
         }
 
         if (!g_redirect_core_events) {

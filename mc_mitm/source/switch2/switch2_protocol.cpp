@@ -60,7 +60,7 @@ namespace ams::switch2::protocol {
         return forward || reverse;
     }
 
-    bool ParseManufacturerData(const uint8_t *data, size_t size, uint16_t *out_pid, bool *out_pairing) {
+    bool ParseManufacturerData(const uint8_t *data, size_t size, uint16_t *out_pid, bool *out_pairing, uint8_t *out_host) {
         if (size < 0x12 || Read16(data) != 0x0553 || Read16(data + 0x5) != 0x057e) {
             return false;
         }
@@ -77,6 +77,9 @@ namespace ams::switch2::protocol {
 
         *out_pid = pid;
         *out_pairing = !has_host;
+        if (out_host) {
+            std::memcpy(out_host, data + 0xc, 6);
+        }
         return true;
     }
 
@@ -168,6 +171,42 @@ namespace ams::switch2::protocol {
     size_t BuildFeatureCommand(uint8_t *out, uint8_t subcommand, uint8_t flags) {
         const uint8_t data[4] = { flags };
         return BuildCommand(out, CommandFeature, subcommand, data, sizeof(data));
+    }
+
+    size_t BuildPairingAddress(uint8_t *out, const uint8_t host[6]) {
+        /* The console gives two addresses, the second being one lower than its own. */
+        uint8_t data[14] = { 0x00, 0x02 };
+        for (size_t i = 0; i < 6; ++i) {
+            data[2 + i] = data[8 + i] = host[5 - i];
+        }
+        --data[8];
+        return BuildCommand(out, CommandPairing, SubcommandPairingAddress, data, sizeof(data));
+    }
+
+    size_t BuildPairingKey(uint8_t *out, const uint8_t key[16]) {
+        uint8_t data[17] = {};
+        std::memcpy(data + 1, key, 16);
+        return BuildCommand(out, CommandPairing, SubcommandPairingKey, data, sizeof(data));
+    }
+
+    size_t BuildPairingConfirm(uint8_t *out, const uint8_t challenge[16]) {
+        uint8_t data[17] = {};
+        std::memcpy(data + 1, challenge, 16);
+        return BuildCommand(out, CommandPairing, SubcommandPairingConfirm, data, sizeof(data));
+    }
+
+    size_t BuildPairingStore(uint8_t *out) {
+        const uint8_t data[1] = {};
+        return BuildCommand(out, CommandPairing, SubcommandPairingStore, data, sizeof(data));
+    }
+
+    bool IsHostAddress(const uint8_t advertised[6], const uint8_t host[6]) {
+        for (size_t i = 1; i < 6; ++i) {
+            if (advertised[i] != host[5 - i]) {
+                return false;
+            }
+        }
+        return advertised[0] == host[5] || advertised[0] == static_cast<uint8_t>(host[5] - 1);
     }
 
     bool ParseResponse(const uint8_t *data, size_t size, Response *out) {

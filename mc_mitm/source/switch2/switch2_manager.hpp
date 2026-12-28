@@ -30,6 +30,12 @@ namespace ams::switch2 {
     /* Called from the Bluetooth core event thread for every BLE event. Returns true if the event was ours and must not reach btm. */
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
 
+    /* Called when the console wakes up or prepares for sleep or shutdown. Our connections are closed by the time this returns. */
+    void NotifyPowerState(bool awake);
+
+    /* Called when the system failed to pick up a BLE event in time. */
+    void NotifyUnreadEvent(bluetooth::BleEventType type);
+
     /* The same for the other two event channels, which can also mention our controllers. */
     bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info);
     bool HandleHidEvent(bluetooth::HidEventType type, const bluetooth::HidEventInfo *info);

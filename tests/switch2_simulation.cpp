@@ -3,10 +3,12 @@
 #define STRATOSPHERE_SHIM 1
 /* Stand-ins for the project headers the manager includes. */
 namespace ams::bluetooth { using Address = ::BtdrvAddress; using BleEventType = ::BtdrvBleEventType; using BleEventInfo = ::BtdrvBleEventInfo; using EventType = ::BtdrvEventType; using EventInfo = ::BtdrvEventInfo; using HidEventType = ::BtdrvHidEventType; using HidEventInfo = ::BtdrvHidEventInfo; namespace ble { inline void WaitInitialized() { } } }
-namespace ams::mitm { struct Config { struct { bool enable = true, enable_log = true; } switch2; }; inline Config g_config; inline Config *GetGlobalConfig() { return &g_config; } inline void WaitInitialized() { } }
+namespace ams::mitm { struct Config { struct { bool enable = true, enable_log = true, remember = true, keep_connected = true; } switch2; }; inline Config g_config; inline Config *GetGlobalConfig() { return &g_config; } inline void WaitInitialized() { } }
 namespace ams::utils { inline bool BluetoothAddressCompare(BtdrvAddress a, BtdrvAddress b) { return !std::memcmp(&a, &b, sizeof(a)); } }
 #include "switch2_protocol.hpp"
 #include "manager_header.inc"
+#include "switch2_storage.hpp"
+namespace ams::switch2::storage { static KnownControllers g_file = {}; static int g_saves = 0; void Load(KnownControllers *o) { *o = g_file; } bool Save(const KnownControllers &k) { g_file = k; ++g_saves; return true; } }
 namespace ams::switch2::log { inline void Launch() { } void Write(const char *, ...); void WriteHex(const char *, const void *, size_t); }
 #include "manager_under_test.inc"
 #include <cstdlib>
@@ -24,7 +26,7 @@ static std::vector<u8> Hex(const std::string &s) { std::vector<u8> v; for (size_
 
 struct Sim {
     /* scenario */
-    u16 pid = 0x2069; bool big_endian = false, padded = true, silent_responses = false, no_service_until_asked = false, never_connect = false, reconnect_adv = false; int lose_every = 0; int reports_until_drop = -1; bool refuse_register = false, only_filtered = false, only_managed = false, connect_fails = false; int system_clients = 0; bool other_clients = false, late_events = false, system_device = false, no_address = false, system_scans = false, unknown_scan = false; int calls = 0, expect_states = 0;
+    u16 pid = 0x2069; bool big_endian = false, padded = true, silent_responses = false, no_service_until_asked = false, never_connect = false, reconnect_adv = false; int lose_every = 0; int reports_until_drop = -1; bool refuse_register = false, only_filtered = false, only_managed = false, connect_fails = false; int system_clients = 0; bool other_clients = false, late_events = false, system_device = false, no_address = false, system_scans = false, unknown_scan = false, silent_drop = false; int calls = 0, expect_states = 0; std::string pairing; bool call_us = false;
     /* state */
     std::deque<std::pair<long long, BtdrvBleEventInfo>> events; std::deque<BtdrvBleEventType> types;
     bool scanning = false, connected = false, input_on = false, resp_on = false, asked = false; long long connected_at = 0; int commands = 0, forwarded = 0, registrations = 0, disconnects = 0, connects = 0;
@@ -59,14 +61,14 @@ static ::Result ScannerCommand(u32 command, bool flag) {
         default: return 0;
     }
 }
-static bool g_btm_scan = false;
+static bool g_btm_scan = false; static int g_ble_offs = 0; extern "C" ::Result btdrvDisableBle(void);
 /* A scan request made by btm, taking the same route as in the service. A failure is fatal to it. */
 static void BtmCall(u32 command, bool flag = false) {
     ::Result rc;
 #ifdef OLD_API
     rc = switch2::HandleSystemCall(command, ScannerCommand(command, flag)).GetValue();
 #else
-    rc = switch2::AbsorbSystemCall(command, flag) ? 0 : switch2::HandleSystemCall(command, flag, ScannerCommand(command, flag)).GetValue();
+    rc = switch2::AbsorbSystemCall(command, flag) ? 0 : switch2::HandleSystemCall(command, flag, command == 48 ? btdrvDisableBle() : ScannerCommand(command, flag)).GetValue();
 #endif
     if (command == 55) g_btm_scan = true; if (command == 56) g_btm_scan = false;
     if (rc && g_btm_aborts++ < 3) std::printf("  btm ABORT 2143-0272: scan command %u failed (0x%x) at %lldms\n", command, rc, sim::now_ms);
@@ -81,14 +83,14 @@ void sim::Step() {
     if (g.scanning != g_scanner.on) g.scanning = g_scanner.on;
     if (g.scanning && now_ms % 90 == 0 && !(g_scanner.filter && g_scanner.conditions)) {
         BtdrvBleEventInfo i{}; i.scan_result.status = 2; i.scan_result.address = { { 0x98, 0xe2, 0x55, 1, 2, 3 } }; i.scan_result.count = 2; i.scan_result.ad_list[0].type = 1; i.scan_result.ad_list[0].data[0] = 6;
-        auto d = Hex(g.reconnect_adv ? "53050100037e0569200001005f1185ebf1480f00000000000000" : "53050100037e0569200001000000000000000f00000000000000"); d[7] = g.pid & 0xff; i.scan_result.ad_list[1].type = 0xff; i.scan_result.ad_list[1].size = d.size(); std::memcpy(i.scan_result.ad_list[1].data, d.data(), d.size());
+        auto d = Hex(g.call_us ? "53050100037e0569200001005544332211980f00000000000000" : g.reconnect_adv ? "53050100037e0569200001005f1185ebf1480f00000000000000" : "53050100037e0569200001000000000000000f00000000000000"); d[7] = g.pid & 0xff; i.scan_result.ad_list[1].type = 0xff; i.scan_result.ad_list[1].size = d.size(); std::memcpy(i.scan_result.ad_list[1].data, d.data(), d.size());
         Push(BtdrvBleEventType_ScanResult, i, 0);
         BtdrvBleEventInfo other{}; other.scan_result.status = 2; other.scan_result.count = 1; other.scan_result.ad_list[0].type = 0xff; other.scan_result.ad_list[0].data[0] = 0x4c; Push(BtdrvBleEventType_ScanResult, other, 0);
     }
     if (g.connected && g.input_on) {
         BtdrvBleEventInfo i{}; auto &n = i.client_notify; n.conn_id = 7; n.op_type = BtdrvGattOperationType_Notification; n.char_uuid = U(switch2::protocol::InputReport05Uuid); n.size = 63; ++g.counter; std::memcpy(n.data, &g.counter, 4); std::memcpy(n.data + 4, &g.buttons, 4);
         auto pack = [&](int o, u16 x, u16 y) { n.data[o] = x; n.data[o + 1] = (x >> 8) | (y << 4); n.data[o + 2] = y >> 4; }; pack(0xa, g.stick[0], g.stick[1]); pack(0xd, g.stick[2], g.stick[3]); n.data[0x1f] = 0x00; n.data[0x20] = 0x0f; Push(BtdrvBleEventType_ClientNotify, i, 0);
-        if (g.reports_until_drop > 0 && --g.reports_until_drop == 0) { g.connected = g.input_on = false; BtdrvBleEventInfo d{}; d.client_connection.status = 2; d.client_connection.client_if = g.client; d.client_connection.conn_id = 7; d.client_connection.address = { { 0x98, 0xe2, 0x55, 1, 2, 3 } }; d.client_connection.reason = 8; Push(BtdrvBleEventType_ClientConnection, d, 0); if (g.no_address) { BtdrvBleEventInfo x = d; x.client_connection.client_if = 1; x.client_connection.conn_id = 0x101; x.client_connection.address = {}; Push(BtdrvBleEventType_ClientConnection, x, 1); } if (g.late_events) { BtdrvBleEventInfo l{}; l.client_notify.conn_id = 7; l.client_notify.char_uuid = U(switch2::protocol::InputReport05Uuid); l.client_notify.op_type = BtdrvGattOperationType_Notification; l.client_notify.size = 63; Push(BtdrvBleEventType_ClientNotify, l, 60); BtdrvBleEventInfo u{}; u.connection_update.conn_id = 7; Push(BtdrvBleEventType_ConnectionUpdate, u, 61); } }
+        if (g.reports_until_drop > 0 && --g.reports_until_drop == 0 && g.silent_drop) { g.connected = g.input_on = false; } else if (g.reports_until_drop == 0 && !g.silent_drop && g.connected) { g.reports_until_drop = -1; g.connected = g.input_on = false; BtdrvBleEventInfo d{}; d.client_connection.status = 2; d.client_connection.client_if = g.client; d.client_connection.conn_id = 7; d.client_connection.address = { { 0x98, 0xe2, 0x55, 1, 2, 3 } }; d.client_connection.reason = 8; Push(BtdrvBleEventType_ClientConnection, d, 0); if (g.no_address) { BtdrvBleEventInfo x = d; x.client_connection.client_if = 1; x.client_connection.conn_id = 0x101; x.client_connection.address = {}; Push(BtdrvBleEventType_ClientConnection, x, 1); } if (g.late_events) { BtdrvBleEventInfo l{}; l.client_notify.conn_id = 7; l.client_notify.char_uuid = U(switch2::protocol::InputReport05Uuid); l.client_notify.op_type = BtdrvGattOperationType_Notification; l.client_notify.size = 63; Push(BtdrvBleEventType_ClientNotify, l, 60); BtdrvBleEventInfo u{}; u.connection_update.conn_id = 7; Push(BtdrvBleEventType_ConnectionUpdate, u, 61); } }
     }
     for (size_t k = 0; k < g.events.size();) { if (g.events[k].first <= now_ms) { auto e = g.events[k].second; auto t = g.types[k]; g.events.erase(g.events.begin() + k); g.types.erase(g.types.begin() + k); if (!switch2::HandleBleEvent(t, &e)) { ++g.forwarded; Btm(t, e); } } else ++k; }
 }
@@ -108,6 +110,8 @@ extern "C" {
 ::Result btdrvRegisterGattClient(const BtdrvGattAttributeUuid *) { ++g.registrations; if (g.refuse_register) return 0x29e71; BtdrvBleEventInfo i{}; i.client_registration.client_if = 3; i.client_registration.status = 1; Push(BtdrvBleEventType_ClientRegistration, i, 20); return 0; }
 ::Result btdrvUnregisterGattClient(u8) { return 0; }
 ::Result btdrvEnableBleScanFilter(bool f) { BtdrvBleEventInfo i{}; i.scan_filter.action = f ? BtdrvBleScanFilterAction_Enable : BtdrvBleScanFilterAction_Disable; Push(BtdrvBleEventType_ScanFilter, i, 5); return ScannerCommand(61, f); }
+::Result btdrvGetAdapterProperty(BtdrvAdapterPropertyType, BtdrvAdapterProperty *p) { const u8 a[] = { 0x98, 0x11, 0x22, 0x33, 0x44, 0x55 }; std::memcpy(p->data, a, 6); return 0; }
+::Result btdrvDisableBle(void) { g_scanner.on = false; g.connected = g.input_on = false; ++g_ble_offs; return 0; }
 ::Result btdrvEnableBle(void) { return 0; } ::Result btdrvClearBleScanFilters(void) { return ScannerCommand(60, false); }
 ::Result btdrvAddBleScanFilterCondition(const BtdrvBleAdvertiseFilter *f) { return 0; }
 static int g_btm_sessions = 0; ::Result btmInitialize(void) { ++g_btm_sessions; CHECK(g_btm_sessions == 1); return 0; } void btmExit(void) { --g_btm_sessions; }
@@ -126,7 +130,7 @@ static int g_btm_sessions = 0; ::Result btmInitialize(void) { ++g_btm_sessions; 
     if (Same(c->uuid, U(switch2::protocol::InputReport05Uuid))) g.input_on = true; else if (Same(c->uuid, U(g.padded ? switch2::protocol::GetExtResponseUuid(g.pid) : switch2::protocol::ResponseUuid))) g.resp_on = true;
     BtdrvBleEventInfo i{}; i.client_notify.conn_id = 7; i.client_notify.op_type = BtdrvGattOperationType_DescriptorWrite; i.client_notify.char_uuid = c->uuid; Push(BtdrvBleEventType_ClientNotify, i, 30); return 0; }
 ::Result btdrvWriteGattCharacteristic(u32, bool, const BtdrvGattId *, const BtdrvGattId *c, const void *b, size_t n, u8, bool r) {
-    CHECK(Same(c->uuid, U(switch2::protocol::CommandUuid)) && !r && g.resp_on); ++g.commands; auto *q = (const u8 *)b; CHECK(q[1] == 0x91 && q[5] == n - 8);
+    CHECK(Same(c->uuid, U(switch2::protocol::CommandUuid)) && !r && g.resp_on); ++g.commands; auto *q = (const u8 *)b; if (q[0] == 0x15) { g.pairing += '0' + q[3]; if (q[3] == 1) { const u8 want[] = { 0, 2, 0x55, 0x44, 0x33, 0x22, 0x11, 0x98, 0x54, 0x44, 0x33, 0x22, 0x11, 0x98 }; CHECK(n == 22 && !std::memcmp(q + 8, want, 14)); } } CHECK(q[1] == 0x91 && q[5] == n - 8);
     if (g.silent_responses || (g.lose_every && g.commands % g.lose_every == 0)) return 0;
     std::vector<u8> a(g.padded ? 14 : 0, 0); a.insert(a.end(), { q[0], 1, 1, q[3], 0x10, 0x78, 0, 0 });
     if (q[0] == 2) { a.insert(a.end(), { 0x40, 0, 0, 0, q[12], q[13], q[14], q[15] }); std::string f(128, 'f'); u32 ad = q[12] | q[13] << 8 | q[14] << 16;
@@ -141,16 +145,16 @@ static int g_btm_sessions = 0; ::Result btmInitialize(void) { ++g_btm_sessions; 
 ::Result hiddbgSetHdlsState(HiddbgHdlsHandle h, const HiddbgHdlsState *s) { CHECK(g.attached && h.handle == 9); g.state = *s; ++g.states; return 0; }
 }
 static int Run(int n) {
-    static const char *names[] = { "Pro Controller 2, ideal", "Joy-Con 2 (L)", "Joy-Con 2 (R)", "big-endian UUIDs", "every 3rd reply lost", "no replies at all", "discovery only when asked", "controller calling its own Switch 2", "never connects", "drops out, then pairs again", "console never searches", "registration refused, borrow a system slot (as seen on 21.0.0)", "registration refused, no system slots seen", "system already scanning when pairing starts, restarts its scan later", "scanner already busy with a scan we never saw start", "borrowed slots refused too", "link also reported to the system's other clients", "events trailing in after a disconnect", "system has an LE device of its own", "system scans and core events while connected", "disconnect reported without an address", "system starts scanning while we are (e.g. on leaving the pairing screen)" };
+    static const char *names[] = { "Pro Controller 2, ideal", "Joy-Con 2 (L)", "Joy-Con 2 (R)", "big-endian UUIDs", "every 3rd reply lost", "no replies at all", "discovery only when asked", "controller calling its own Switch 2", "never connects", "drops out, then pairs again", "console never searches", "registration refused, borrow a system slot (as seen on 21.0.0)", "registration refused, no system slots seen", "system already scanning when pairing starts, restarts its scan later", "scanner already busy with a scan we never saw start", "borrowed slots refused too", "link also reported to the system's other clients", "events trailing in after a disconnect", "system has an LE device of its own", "system scans and core events while connected", "disconnect reported without an address", "system starts scanning while we are (e.g. on leaving the pairing screen)", "connection lost without notice, paired again", "connection lost without notice after pairing is over", "known controller calls this console, no pairing screen", "known controller calls another console", "system restarts BLE while connected", "system restarts BLE while connected, allowed to", "sleep and wake up, controller calls again", "remembering switched off", "system restarts BLE, then sleeps before it is back" };
     if (n >= (int)std::size(names)) return -1;
     std::printf("%s\n", names[n]);
     if (n == 1) { g.pid = 0x2067; g.padded = false; } if (n == 2) { g.pid = 0x2066; g.padded = false; } if (n == 3) g.big_endian = true; if (n == 4) g.lose_every = 3; if (n == 5) g.silent_responses = true; if (n == 6) g.no_service_until_asked = true; if (n == 7) g.reconnect_adv = true; if (n == 8) g.never_connect = true, g.end = 60'000; if (n == 9) g.reports_until_drop = 100;
-    if (n == 11) g.refuse_register = true, g.system_clients = 4; if (n == 12) g.refuse_register = true, g.end = 60'000; if (n == 13) { g.refuse_register = true, g.system_clients = 4, g.system_scans = true; } if (n == 21) g.system_scans = true; if (n == 14) g_scanner.on = true; if (n == 15) g.refuse_register = g.connect_fails = true, g.system_clients = 4;
+    if (n == 11) g.refuse_register = true, g.system_clients = 4; if (n == 12) g.refuse_register = true, g.end = 60'000; if (n == 13) { g.refuse_register = true, g.system_clients = 4, g.system_scans = true; } if (n == 21) g.system_scans = true; if (n == 22) g.silent_drop = true, g.reports_until_drop = 100; if (n == 23) g.silent_drop = true, g.reports_until_drop = 1800, g.end = 60'000; if (n >= 24) g.end = 70'000; if (n == 24 || n == 25) { switch2::storage::g_file = { 1, { { 0x98, 0xe2, 0x55, 1, 2, 3 } } }; (n == 24 ? g.call_us : g.reconnect_adv) = true; } if (n == 27) mitm::g_config.switch2.keep_connected = false; if (n == 29) mitm::g_config.switch2.remember = false; if (n == 14) g_scanner.on = true; if (n == 15) g.refuse_register = g.connect_fails = true, g.system_clients = 4;
     if (n >= 16) g.refuse_register = true, g.system_clients = 4; if (n == 16) g.other_clients = true; if (n == 17) g.late_events = true, g.reports_until_drop = 100; if (n == 18) g.system_device = true; if (n == 20) g.no_address = true, g.reports_until_drop = 100;
     for (int i = 1; i <= g.system_clients; ++i) { BtdrvBleEventInfo e{}; e.client_registration.client_if = i; e.client_registration.status = 1; CHECK(!switch2::HandleBleEvent(BtdrvBleEventType_ClientRegistration, &e)); }
     if (n == 13) { BtmCall(57); BtmCall(61, true); BtmCall(55); }
     switch2::Launch(); CHECK(os::g_entry != nullptr);
-    if (n != 10) switch2::NotifyInquiryStatus(true);
+    if (n != 10 && n != 24 && n != 25) switch2::NotifyInquiryStatus(true);
     g.on_step = [n] { if (n == 19 && sim::now_ms > 24'500 && g.calls++ == 0) {
             CHECK(g.attached);
             CHECK(switch2::HandleSystemCall(58, false, 0x29e71).GetValue() == 0); CHECK(switch2::HandleSystemCall(55, false, 0).GetValue() == 0); CHECK(switch2::HandleSystemCall(47, false, 0x29e71).GetValue() == 0x29e71);
@@ -159,9 +163,12 @@ static int Run(int n) {
             BtdrvHidEventInfo h{}; h.connection.v12.addr = { { 0x98, 0xe2, 0x55, 1, 2, 3 } }; CHECK(switch2::HandleHidEvent(BtdrvHidEventType_Connection, &h)); h.connection.v12.addr.address[0] = 1; CHECK(!switch2::HandleHidEvent(BtdrvHidEventType_Connection, &h));
             /* a backlog of reports must collapse into the newest one */
             const int before = g.states; for (int i = 0; i < 20; ++i) { BtdrvBleEventInfo q{}; auto &m = q.client_notify; m.conn_id = 7; m.op_type = BtdrvGattOperationType_Notification; m.char_uuid = U(switch2::protocol::InputReport05Uuid); m.size = 63; m.data[4] = i == 19 ? 0x04 : 0x08; CHECK(switch2::HandleBleEvent(BtdrvBleEventType_ClientNotify, &q)); } g.expect_states = before; }
+        if (n >= 26 && sim::now_ms > 20'000) g.call_us = true;
+        if (n == 26 || n == 27 || n == 30) { if (sim::now_ms > 22'000 && g.calls == 0) { ++g.calls; BtmCall(48); CHECK(g_ble_offs == (n == 27)); } if (n != 30 && sim::now_ms > 24'000 && g.calls == 1) { ++g.calls; BtmCall(47); BtmCall(98); BtmCall(61, true); BtmCall(57); } }
+        if (n == 28 || n == 30) { if (sim::now_ms > 24'000 && g.calls == (n == 30)) { ++g.calls; switch2::NotifyPowerState(false); if (n == 30) CHECK(g_ble_offs == 1); } if (sim::now_ms > 26'000 && sim::now_ms < 30'000) CHECK(!g.attached && !g_scanner.on); if (sim::now_ms > 30'000 && g.calls == 1 + (n == 30)) { ++g.calls; if (n == 30) BtmCall(47); switch2::NotifyPowerState(true); } }
         if (sim::now_ms > 25'000) { g.buttons = switch2::protocol::Button_A | switch2::protocol::Button_ZL | switch2::protocol::Button_Home | switch2::protocol::Button_GL; g.stick[0] = 0xfff; g.stick[2] = 0; if (n != 8) switch2::NotifyInquiryStatus(false); } };
     try { os::g_entry(nullptr); } catch (Done &) { }
-    const bool works = n <= 6 || n == 9 || n == 11 || n == 13 || n == 14 || n >= 16;
+    const bool works = n <= 6 || n == 9 || n == 11 || n == 13 || n == 14 || (n >= 16 && n != 23 && n != 25);
     CHECK(g.attached == works); CHECK(g_btm_aborts == 0); if (n == 11) CHECK(g.client == 4 && g.registrations == 1 && !g.managed);
     if (works) {
         CHECK(g.states > 100); CHECK(g.state.battery_level == (g.silent_responses ? 4 : 2)); CHECK((g.state.buttons & (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home)) == (HidNpadButton_A | HidNpadButton_ZL | HiddbgNpadButton_Home));
@@ -170,7 +177,8 @@ static int Run(int n) {
         CHECK(g.device.deviceType == (g.pid == 0x2067 ? HidDeviceType_JoyLeft2 : g.pid == 0x2066 ? HidDeviceType_JoyRight1 : HidDeviceType_FullKey3)); if (n == 0) CHECK((g.device.singleColorBody & 0xffffff) == 0x232323);
         if (n == 13 || n == 14 || n == 21) CHECK(g_scanner.on); else CHECK(!g_scanner.on); if (n == 13 || n == 21) CHECK(g_scanner.filter && g_scanner.conditions == 1);
     }
-    if (n == 7) CHECK(g.connects == 0); if (n == 8) CHECK(g.connects >= 3); if (n == 9) CHECK(g.connects == 2); if (n == 10) CHECK(g.registrations == 0 && g.connects == 0);
+    if (n == 24) CHECK(g.pairing == "" && g.connects == 1 && switch2::storage::g_saves == 0); if (n == 25) CHECK(g.connects == 0); if (n == 26 || n == 29) CHECK(g.connects == 1); if (n == 27 || n == 28 || n == 30) CHECK(g.connects == 2 && g.pairing == "1423"); if (n == 29) CHECK(g.pairing == ""); if (n == 0 || n == 1 || n == 2 || n == 26) CHECK(g.pairing == "1423" && switch2::storage::g_file.count == 1); if (n == 5) CHECK(g.pairing == "111" && switch2::storage::g_file.count == 0);
+    if (n == 7) CHECK(g.connects == 0); if (n == 8) CHECK(g.connects >= 3); if (n == 9 || n == 22) CHECK(g.connects == 2); if (n == 23) CHECK(g.connects == 1 && g.disconnects == 1 && g.states > 1000); if (n == 10) CHECK(g.registrations == 0 && g.connects == 0);
     return g_failures;
 }
 int main(int c, char **v) { g_verbose = c > 2; const int r = Run(std::atoi(v[1])); if (r > 0) std::printf("%s", g_verbose ? "" : g_log.c_str()); return r < 0 ? 99 : r != 0; }

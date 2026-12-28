@@ -16,6 +16,7 @@
 #include "switch2_manager.hpp"
 #include "switch2_protocol.hpp"
 #include "switch2_log.hpp"
+#include "switch2_storage.hpp"
 #include "../mcmitm_config.hpp"
 #include "../mcmitm_initialization.hpp"
 #include "../utils.hpp"
@@ -50,7 +51,13 @@ namespace ams::switch2 {
         constexpr s64    DiscoveryTimeoutMs   = 12'000;
         constexpr s64    DiscoveryIntervalMs  = 250;
         constexpr s64    StepTimeoutMs        = 700;
+        constexpr s64    SilenceTimeoutMs     = 4'000;   /* controllers report constantly, even when nothing is pressed */
+        constexpr s64    SilenceSuspectMs     = 1'000;
         constexpr int    StepAttempts         = 3;
+        constexpr s64    ListenAfterConnectMs = 30'000;  /* how long to wait for further known controllers once one is connected */
+        constexpr s64    ListenQuietMs        = 4'000;   /* stay out of the way while the system sets up Bluetooth */
+        constexpr s64    ListenStartMs        = 12'000;
+        constexpr u16    FastInterval = 6, SafeInterval = 12;   /* in units of 1.25ms */
 
         /* Arbitrary UUID identifying us as a GATT client. */
         constexpr Uuid128 ClientUuid = {{ 0x6d,0x63,0x2e,0x73,0x77,0x69,0x74,0x63,0x68,0x32,0x2e,0x62,0x6c,0x65,0x00,0x01 }};
@@ -194,6 +201,54 @@ namespace ams::switch2 {
         constinit std::atomic<bool> g_used_scanner    = false;
         constinit std::atomic<int>  g_own_filter_events = 0;
 
+        /* The system switches Bluetooth LE off and on again now and then, cutting off every controller. */
+        constinit std::atomic<bool> g_ble_enabled      = true;
+        constinit std::atomic<bool> g_ble_lost         = false;
+        constinit std::atomic<bool> g_disable_absorbed = false;
+        constinit std::atomic<bool> g_links_active     = false;
+        constinit std::atomic<s64>  g_last_system_call = 0;
+
+        constinit std::atomic<bool> g_awake = true;
+        os::Event g_sleep_ready_event(os::EventClearMode_AutoClear);
+
+        /* Only used on our own thread. */
+        constinit storage::KnownControllers g_known = {};
+        constinit u8 g_host_address[6] = {};
+        constinit bool g_host_address_known = false;
+
+        bool IsRememberingEnabled() { return mitm::GetGlobalConfig()->switch2.remember; }
+
+        void FetchHostAddress() {
+            if (g_host_address_known || hos::GetVersion() < hos::Version_12_0_0) {
+                return;
+            }
+            static constinit BtdrvAdapterProperty s_property = {};
+            const Result rc = btdrvGetAdapterProperty(BtdrvAdapterPropertyType_Address, &s_property);
+            if (R_FAILED(rc)) {
+                log::Write("console address not available: 0x%x", rc.GetValue());
+                return;
+            }
+            std::memcpy(g_host_address, s_property.data, sizeof(g_host_address));
+            for (const u8 b : g_host_address) {
+                g_host_address_known = g_host_address_known || b != 0;
+            }
+        }
+
+        void Remember(const bluetooth::Address &address) {
+            for (size_t i = 0; i < g_known.count; ++i) {
+                if (std::memcmp(g_known.addresses[i], &address, sizeof(address)) == 0) {
+                    return;
+                }
+            }
+            if (g_known.count == storage::MaxKnown) {
+                /* Make room by forgetting the oldest one. */
+                std::memmove(g_known.addresses[0], g_known.addresses[1], sizeof(g_known.addresses) - sizeof(g_known.addresses[0]));
+                --g_known.count;
+            }
+            std::memcpy(g_known.addresses[g_known.count++], &address, sizeof(address));
+            log::Write("list of known controllers %s, %u entries", storage::Save(g_known) ? "saved" : "couldn't be saved", g_known.count);
+        }
+
         bool IsSystemConnection(u32 conn_id) {
             for (size_t i = 0; i < g_system_conn_count; ++i) {
                 if (g_system_conn_ids[i] == conn_id) {
@@ -224,6 +279,7 @@ namespace ams::switch2 {
         constexpr u8 OpTypeCoreEvent  = 0xf0;
         constexpr u8 OpTypeHidEvent   = 0xf1;
         constexpr u8 OpTypeSystemCall = 0xf2;
+        constexpr u8 OpTypeUnread     = 0xf3;
 
         u64 PackAddress(const bluetooth::Address &address) {
             u64 out = 0;
@@ -306,6 +362,10 @@ namespace ams::switch2 {
             ReadPrimaryCalibration,
             ReadSecondaryCalibration,
             ReadUserCalibration,
+            PairAddress,
+            PairKey,
+            PairConfirm,
+            PairStore,
             SetLeds,
             SetFeatureMask,
             EnableFeatures,
@@ -315,7 +375,8 @@ namespace ams::switch2 {
 
         constexpr const char *StepNames[] = {
             "Idle", "Connecting", "ConfigureMtu", "Discover", "SubscribeResponse", "SubscribeExtResponse", "ReadFactoryInfo",
-            "ReadPrimaryCalibration", "ReadSecondaryCalibration", "ReadUserCalibration", "SetLeds", "SetFeatureMask", "EnableFeatures", "SubscribeInput", "Running",
+            "ReadPrimaryCalibration", "ReadSecondaryCalibration", "ReadUserCalibration",
+            "PairAddress", "PairKey", "PairConfirm", "PairStore", "SetLeds", "SetFeatureMask", "EnableFeatures", "SubscribeInput", "Running",
         };
 
         Result EnsureHdls() {
@@ -340,6 +401,7 @@ namespace ams::switch2 {
                 u16 m_pid = 0;
                 u8 m_client_if = InvalidClientIf;
                 ConnectMethod m_method = ConnectMethod::Own;
+                bool m_new = false;     /* paired with the sync button, as opposed to coming back by itself */
                 u32 m_conn_id = InvalidConnId;
 
                 StickCalibration m_left_calibration = DefaultStickCalibration, m_right_calibration = DefaultStickCalibration;
@@ -362,7 +424,7 @@ namespace ams::switch2 {
                 bool IsMadeWith(u8 client_if) const { return m_client_if == client_if; }
                 bool HasAddress(const bluetooth::Address &address) const { return !this->IsIdle() && utils::BluetoothAddressCompare(m_address, address); }
 
-                bool Connect(const bluetooth::Address &address, u16 pid, ConnectMethod method, u8 client_if) {
+                bool Connect(const bluetooth::Address &address, u16 pid, bool is_new, ConnectMethod method, u8 client_if) {
                     const size_t index = m_index;
                     *this = Controller();
                     m_index   = index;
@@ -370,15 +432,18 @@ namespace ams::switch2 {
                     m_pid     = pid;
                     m_client_if = client_if;
                     m_method  = method;
+                    m_new     = is_new;
+                    g_links_active = true;
                     g_addresses[m_index] = PackAddress(address);
                     g_isolated = true;
 
-                    /* 15ms, no latency, 3s supervision timeout. */
-                    const BtdrvBleConnectionParameter param = { .min_conn_interval = 12, .max_conn_interval = 12, .min_ce_length = 0, .max_ce_length = 0, .slave_latency = 0, .supervision_tout = 300 };
+                    /* A report takes up three packets, so ask for a short interval and enough time in each for all of them. No latency, 3s supervision timeout. */
+                    const u16 interval = g_connect_timeouts == 0 ? FastInterval : SafeInterval;
+                    const BtdrvBleConnectionParameter param = { .min_conn_interval = interval, .max_conn_interval = interval, .min_ce_length = 4, .max_ce_length = 6, .slave_latency = 0, .supervision_tout = 300 };
                     const Result param_result = btdrvSetBleConnectionParameter(address, &param, true);
 
                     const Result rc = btdrvConnectGattServer(client_if, address, true, 0);
-                    log::Write("[%zu] connecting to %s using %s (client_if=%u): params=0x%x connect=0x%x", m_index, GetProductName(pid), ConnectMethodNames[static_cast<u8>(method)], client_if, param_result.GetValue(), rc.GetValue());
+                    log::Write("[%zu] connecting to %s%s using %s (client_if=%u): interval=%u params=0x%x connect=0x%x", m_index, is_new ? "" : "known ", GetProductName(pid), ConnectMethodNames[static_cast<u8>(method)], client_if, interval, param_result.GetValue(), rc.GetValue());
                     if (R_FAILED(rc)) {
                         return false;
                     }
@@ -468,6 +533,10 @@ namespace ams::switch2 {
                         case Step::ReadPrimaryCalibration:   expected = is_memory && address == MemoryPrimaryCalibration; break;
                         case Step::ReadSecondaryCalibration: expected = is_memory && address == MemorySecondaryCalibration; break;
                         case Step::ReadUserCalibration:      expected = is_memory && address == MemoryUserCalibration; break;
+                        case Step::PairAddress:              expected = response.command == CommandPairing && response.subcommand == SubcommandPairingAddress; break;
+                        case Step::PairKey:                  expected = response.command == CommandPairing && response.subcommand == SubcommandPairingKey; break;
+                        case Step::PairConfirm:              expected = response.command == CommandPairing && response.subcommand == SubcommandPairingConfirm; break;
+                        case Step::PairStore:                expected = response.command == CommandPairing && response.subcommand == SubcommandPairingStore; break;
                         case Step::SetLeds:                  expected = response.command == CommandLed; break;
                         case Step::SetFeatureMask:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureMask; break;
                         case Step::EnableFeatures:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureEnable; break;
@@ -479,6 +548,10 @@ namespace ams::switch2 {
                     }
                     if (is_memory) {
                         this->HandleMemory(address, memory, memory_size);
+                    }
+                    if (m_step == Step::PairStore) {
+                        log::Write("[%zu] the controller will remember this console", m_index);
+                        Remember(m_address);
                     }
                     this->Advance();
                 }
@@ -501,7 +574,7 @@ namespace ams::switch2 {
                 }
 
                 void RequestPowerInfo(s64 now) {
-                    if (m_step != Step::Running || now < m_next_power_read) {
+                    if (m_step != Step::Running || now < m_next_power_read || m_power_failures >= 3) {
                         return;
                     }
                     m_next_power_read = now + (m_power_known ? 60'000 : 10'000);
@@ -515,6 +588,7 @@ namespace ams::switch2 {
                 void OnCharacteristicRead(u32 result, const u8 *data, size_t size) {
                     PowerInfo power;
                     if (result != 0 || !ParsePowerInfo(data, size, &power)) {
+                        ++m_power_failures;
                         log::Write("[%zu] battery level not available: 0x%x, %zu bytes", m_index, result, size);
                         return;
                     }
@@ -576,8 +650,27 @@ namespace ams::switch2 {
                     }
                 }
 
+                /* Time since the last input report. */
+                s64 GetSilence(s64 now) const {
+                    InputSlot &slot = g_inputs[m_index];
+                    std::scoped_lock lk(slot.lock);
+                    return slot.last_ms != 0 ? now - slot.last_ms : 0;
+                }
+
+                /* Whether a controller we think is connected must have lost its connection, given that it's calling out for one. */
+                bool IsStale(s64 now) const { return m_step == Step::Running && this->GetSilence(now) >= SilenceSuspectMs; }
+
                 void Tick(s64 now) {
-                    if (m_step == Step::Idle || m_step == Step::Running) {
+                    if (m_step == Step::Idle) {
+                        return;
+                    }
+
+                    if (m_step == Step::Running) {
+                        /* We aren't always told about a lost connection. */
+                        if (const s64 silence = this->GetSilence(now); silence >= SilenceTimeoutMs) {
+                            log::Write("[%zu] nothing received for %lldms after %u reports", m_index, static_cast<long long>(silence), m_report_count);
+                            this->Abort("the controller went silent");
+                        }
                         return;
                     }
 
@@ -605,6 +698,10 @@ namespace ams::switch2 {
                         this->Issue();
                     } else if (m_step == Step::SubscribeInput) {
                         this->Abort("no input reports arrived");
+                    } else if (m_step >= Step::PairAddress && m_step <= Step::PairStore) {
+                        /* Never store a half-finished exchange. */
+                        log::Write("[%zu] %s: no answer, the controller won't remember this console", m_index, StepNames[static_cast<u8>(m_step)]);
+                        this->Begin(Step::SetLeds);
                     } else {
                         /* Everything else only affects calibration, colours or lights, so carry on without it. */
                         log::Write("[%zu] %s: no answer, skipping", m_index, StepNames[static_cast<u8>(m_step)]);
@@ -619,6 +716,7 @@ namespace ams::switch2 {
                 /* Full until we know better, rather than a false low battery warning. */
                 PowerInfo m_power = { false, false, 4 };
                 bool m_power_known = false;
+                int m_power_failures = 0;
                 s64 m_next_power_read = 0;
 
                 bool IsSubscribeStep() const {
@@ -636,6 +734,14 @@ namespace ams::switch2 {
                     Step next = static_cast<Step>(static_cast<u8>(m_step) + 1);
                     if (next == Step::ReadSecondaryCalibration && m_pid != ProductIdProController2) {
                         next = Step::ReadUserCalibration;
+                    }
+                    if (next == Step::PairAddress) {
+                        if (m_new && IsRememberingEnabled()) {
+                            FetchHostAddress();
+                        }
+                        if (!m_new || !IsRememberingEnabled() || !g_host_address_known) {
+                            next = Step::SetLeds;
+                        }
                     }
                     this->Begin(next);
                 }
@@ -657,7 +763,7 @@ namespace ams::switch2 {
                     ++m_attempts;
                     m_deadline = NowMs() + (m_step == Step::SubscribeInput ? 3 * StepTimeoutMs : StepTimeoutMs);
 
-                    u8 command[MaxCommandSize];
+                    u8 command[MaxCommandSize], random[16];
                     size_t size = 0;
                     Result rc = ResultSuccess();
 
@@ -670,6 +776,10 @@ namespace ams::switch2 {
                         case Step::ReadPrimaryCalibration:   size = BuildMemoryRead(command, MemoryPrimaryCalibration, MemoryReadSize); break;
                         case Step::ReadSecondaryCalibration: size = BuildMemoryRead(command, MemorySecondaryCalibration, MemoryReadSize); break;
                         case Step::ReadUserCalibration:      size = BuildMemoryRead(command, MemoryUserCalibration, MemoryReadSize); break;
+                        case Step::PairAddress:              size = BuildPairingAddress(command, g_host_address); break;
+                        case Step::PairKey:                  os::GenerateRandomBytes(random, sizeof(random)); size = BuildPairingKey(command, random); break;
+                        case Step::PairConfirm:              os::GenerateRandomBytes(random, sizeof(random)); size = BuildPairingConfirm(command, random); break;
+                        case Step::PairStore:                size = BuildPairingStore(command); break;
                         case Step::SetLeds:                  size = BuildSetLeds(command, 1u << m_index); break;
                         case Step::SetFeatureMask:           size = BuildFeatureCommand(command, SubcommandFeatureMask, FeatureButtons | FeatureSticks); break;
                         case Step::EnableFeatures:           size = BuildFeatureCommand(command, SubcommandFeatureEnable, FeatureButtons | FeatureSticks); break;
@@ -823,6 +933,8 @@ namespace ams::switch2 {
                 s64 m_register_deadline = 0;
                 s64 m_retry_after = 0;
                 s64 m_scan_until = 0, m_scan_retry_after = 0;
+                s64 m_started = 0, m_listen_until = 0;
+                bool m_listening = false, m_was_awake = true;
                 u32 m_scan_results = 0;
 
                 int m_register_attempts = 0;
@@ -847,8 +959,39 @@ namespace ams::switch2 {
                 bool m_prefer_borrowed = false;
 
             public:
+                void Start() {
+                    m_started = NowMs();
+                    if (IsRememberingEnabled()) {
+                        storage::Load(&g_known);
+                        FetchHostAddress();
+                        log::Write("known controllers: %u", g_known.count);
+                    }
+                }
+
                 void Tick() {
                     const s64 now = NowMs();
+
+                    if (g_ble_lost.exchange(false)) {
+                        CloseAll("the console switched Bluetooth LE off");
+                    }
+                    if (const bool awake = g_awake; awake != m_was_awake) {
+                        m_was_awake = awake;
+                        log::Write(awake ? "the console woke up" : "the console is going to sleep or shutting down");
+                        if (!awake) {
+                            if (g_scanning) {
+                                this->StopScan();
+                            }
+                            CloseAll("the console is going to sleep");
+                            g_links_active = false;
+                            g_sleep_ready_event.Signal();
+                        }
+                        /* Give the system time to set up Bluetooth again. */
+                        g_last_system_call = now;
+                        m_scan_until = 0;
+                    }
+                    if (!m_was_awake) {
+                        return;
+                    }
 
                     /* Only search while the console does. Searching takes radio time away from connected controllers. */
                     if (g_inquiry_stopped.exchange(false)) {
@@ -865,7 +1008,9 @@ namespace ams::switch2 {
                         controller.RequestPowerInfo(now);
                     }
 
+                    g_links_active = HasLinks();
                     if (g_extend_scan.exchange(false)) {
+                        m_listen_until = now + ListenAfterConnectMs;
                         /* Leave time to pair another one. */
                         m_scan_until = std::max(m_scan_until, now + ScanWindowMs);
                     }
@@ -895,7 +1040,14 @@ namespace ams::switch2 {
                         g_connect_timeouts = 0;
                     }
 
-                    const bool want_scan = now < m_scan_until && this->CanConnect();
+                    /* Besides looking for new controllers, listen for known ones that are calling us. */
+                    const bool searching  = now < m_scan_until;
+                    const bool listening  = !searching && this->WantListen(now);
+                    const bool want_scan  = g_ble_enabled && (searching || listening) && this->CanConnect();
+                    if (listening != m_listening) {
+                        m_listening = listening;
+                        log::Write(listening ? "listening for known controllers" : "no longer listening for known controllers");
+                    }
                     if (want_scan) {
                         if (!m_logged_clients) {
                             this->LogClients();
@@ -926,6 +1078,7 @@ namespace ams::switch2 {
                                 case OpTypeCoreEvent:  log::Write("system core event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
                                 case OpTypeHidEvent:   log::Write("system hid event type=%u detail=0x%x%s", event.value, event.result, event.status ? ", ours, withheld" : ""); break;
                                 case OpTypeSystemCall: log::Write("system called %s: 0x%x%s", GetSystemCallName(event.value), event.result, event.status ? ", handled by us" : ""); break;
+                                case OpTypeUnread:     log::Write("the system didn't pick up BLE event type=%u, moving on", event.value); break;
                                 default: break;
                             }
                         }
@@ -964,6 +1117,40 @@ namespace ams::switch2 {
                 }
 
             private:
+                static bool HasLinks() {
+                    return std::any_of(std::begin(g_controllers), std::end(g_controllers), [](const Controller &c) { return !c.IsIdle(); });
+                }
+
+                static void CloseAll(const char *reason) {
+                    for (auto &controller : g_controllers) {
+                        if (!controller.IsIdle()) {
+                            controller.Abort(reason);
+                        }
+                    }
+                }
+
+                bool WantListen(s64 now) const {
+                    if (!IsRememberingEnabled() || !g_host_address_known || now < m_started + ListenStartMs || now < g_last_system_call + ListenQuietMs) {
+                        return false;
+                    }
+                    /* The system comes first if it needs the scanner for itself. */
+                    if (g_system_scanning) {
+                        return false;
+                    }
+                    /* Listening takes radio time away from connected controllers, so don't go on forever once there is one. */
+                    if (HasLinks() && now >= m_listen_until) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < g_known.count; ++i) {
+                        bluetooth::Address address;
+                        std::memcpy(&address, g_known.addresses[i], sizeof(address));
+                        if (std::none_of(std::begin(g_controllers), std::end(g_controllers), [&](const Controller &c) { return c.HasAddress(address); })) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
                 static Controller *Find(u32 conn_id) {
                     for (auto &controller : g_controllers) {
                         if (controller.IsConnection(conn_id)) {
@@ -1103,16 +1290,23 @@ namespace ams::switch2 {
                     }
 
                     const bool pairing = event.data[0] != 0;
+                    const bool returning = !pairing && IsRememberingEnabled() && g_host_address_known && IsHostAddress(event.data + 1, g_host_address);
                     if (m_scan_results++ < 5) {
-                        log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : "looking for another console (hold its sync button)");
+                        log::Write("found %s, %s", GetProductName(event.value), pairing ? "ready to pair" : returning ? "calling this console" : "looking for another console (hold its sync button)");
                     }
-                    if (!g_scanning || !pairing || !CanConnect()) {
+                    /* New controllers are only accepted while the console is searching, not whenever we happen to be listening. */
+                    const bool accept = returning || (pairing && NowMs() < m_scan_until);
+                    if (!g_scanning || !accept || !CanConnect()) {
                         return;
                     }
 
                     size_t slot = MaxControllers;
                     for (size_t i = 0; i < MaxControllers; ++i) {
                         if (g_controllers[i].HasAddress(event.address)) {
+                            if (g_controllers[i].IsStale(NowMs())) {
+                                /* The next advertisement will be used to connect again. */
+                                g_controllers[i].Abort("the controller is looking for a console again");
+                            }
                             return;
                         }
                         if (slot == MaxControllers && g_controllers[i].IsIdle()) {
@@ -1134,7 +1328,7 @@ namespace ams::switch2 {
                         return;
                     }
 
-                    if (!g_controllers[slot].Connect(event.address, event.value, use_borrowed ? ConnectMethod::Borrowed : ConnectMethod::Own, client_if)) {
+                    if (!g_controllers[slot].Connect(event.address, event.value, pairing, use_borrowed ? ConnectMethod::Borrowed : ConnectMethod::Own, client_if)) {
                         if (!use_borrowed) {
                             /* The registration doesn't survive the radio being turned off, for example by sleep mode. */
                             g_client_if = InvalidClientIf;
@@ -1206,11 +1400,12 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 6), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 7), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
             }
+            g_manager.Start();
 
             static constinit Event s_event = {};
             for (;;) {
@@ -1357,7 +1552,7 @@ namespace ams::switch2 {
                 bool found = false;
                 for (size_t i = 0; i < std::min<size_t>(scan.count, util::size(scan.ad_list)) && !found; ++i) {
                     bool pairing = false;
-                    if (scan.ad_list[i].type == 0xff && ParseManufacturerData(scan.ad_list[i].data, sizeof(scan.ad_list[i].data), &event.value, &pairing)) {
+                    if (scan.ad_list[i].type == 0xff && ParseManufacturerData(scan.ad_list[i].data, sizeof(scan.ad_list[i].data), &event.value, &pairing, event.data + 1)) {
                         event.address = scan.address;
                         event.data[0] = pairing;
                         found = true;
@@ -1483,6 +1678,29 @@ namespace ams::switch2 {
         return true;
     }
 
+    void NotifyPowerState(bool awake) {
+        if (!g_launched || g_awake.exchange(awake) == awake) {
+            return;
+        }
+        g_sleep_ready_event.Clear();
+        g_wake_event.Signal();
+        if (!awake) {
+            /* The system expects a prompt answer, so don't insist. */
+            g_sleep_ready_event.TimedWait(TimeSpan::FromMilliSeconds(500));
+            if (g_disable_absorbed.exchange(false)) {
+                /* It wanted Bluetooth LE to be off, and now that matters. */
+                static_cast<void>(btdrvDisableBle());
+                g_ble_enabled = false;
+            }
+        }
+    }
+
+    void NotifyUnreadEvent(bluetooth::BleEventType type) {
+        if (g_launched) {
+            Trace(OpTypeUnread, type, 0, 0, false);
+        }
+    }
+
     bool HandleCoreEvent(bluetooth::EventType type, const bluetooth::EventInfo *info) {
         if (!g_launched || !g_isolated || hos::GetVersion() < hos::Version_12_0_0 || type == BtdrvEventType_InquiryDevice) {
             return false;
@@ -1522,7 +1740,14 @@ namespace ams::switch2 {
 
         void NoteSystemCall(u32 command, bool flag) {
             switch (command) {
-                case 48: g_system_scanning = false;             break;  /* DisableBle */
+                case 47: g_ble_enabled = true;                  break;  /* EnableBle */
+                case 48:                                                /* DisableBle, which ends scans and connections */
+                    g_system_scanning = false;
+                    g_scanning        = false;
+                    g_ble_enabled     = false;
+                    g_ble_lost        = true;
+                    g_wake_event.Signal();
+                    break;
                 case 55: g_system_scanning = true;              break;
                 case 56: g_system_scanning = false;             break;
                 case 61: g_system_filter   = flag ? 1 : 0;      break;
@@ -1533,8 +1758,25 @@ namespace ams::switch2 {
     }
 
     bool AbsorbSystemCall(u32 command, bool flag) {
+        if (!g_launched) {
+            return false;
+        }
+        g_last_system_call = NowMs();
+
+        /* The system switches Bluetooth LE off and on again some time after a controller has connected. Without sleep mode being involved, */
+        /* there's nothing to gain from it, while it would cut off our controllers. */
+        if (command == 48 && g_awake && g_links_active && mitm::GetGlobalConfig()->switch2.keep_connected) {
+            g_disable_absorbed = true;
+            Trace(OpTypeSystemCall, command, 0, 0, true);
+            return true;
+        }
+        if (command == 47 && g_disable_absorbed.exchange(false)) {
+            Trace(OpTypeSystemCall, command, 0, 0, true);
+            return true;
+        }
+
         /* While we're scanning, the system's scan is put off until we're done. Changes to its list of filters can go ahead. */
-        if (!g_launched || !g_scanning || (command != 55 && command != 56 && command != 61)) {
+        if (!g_scanning || (command != 55 && command != 56 && command != 61)) {
             return false;
         }
         NoteSystemCall(command, flag);
@@ -1543,6 +1785,7 @@ namespace ams::switch2 {
     }
 
     Result HandleSystemCall(u32 command, bool flag, Result result) {
+        g_last_system_call = NowMs();
         /* btm treats a failed scan request as fatal. Once we've used the scanner, a failure may well be our doing. */
         const bool mask = R_FAILED(result) && g_used_scanner && IsScanCommand(command);
         if (R_SUCCEEDED(result) || mask) {

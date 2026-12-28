@@ -81,8 +81,12 @@ namespace ams::bluetooth::ble {
         }
 
         if (!g_redirect_ble_events) {
+            g_data_read_event.Clear();
             g_system_event_fwd.Signal();
-            g_data_read_event.Wait();
+            // Don't let the system hold up the events for our own controllers indefinitely
+            if (!g_data_read_event.TimedWait(TimeSpan::FromMilliSeconds(1000))) {
+                switch2::NotifyUnreadEvent(g_current_event_type);
+            }
         }
 
         if (g_system_event_user_fwd.GetBase()->state) {

@@ -84,7 +84,8 @@ namespace ams::switch2::protocol {
 
     /* Advertisement manufacturer data, starting from the company id. Returns true for a supported controller. */
     /* out_pairing is set when the controller isn't calling out to a specific console, i.e. the sync button was held. */
-    bool ParseManufacturerData(const uint8_t *data, size_t size, uint16_t *out_pid, bool *out_pairing);
+    /* out_host receives the address of that console, last byte first. */
+    bool ParseManufacturerData(const uint8_t *data, size_t size, uint16_t *out_pid, bool *out_pairing, uint8_t *out_host = nullptr);
 
     bool ParseInputReport05(const uint8_t *data, size_t size, InputReport *out);
     bool ParseStickCalibration(const uint8_t data[9], StickCalibration *out);
@@ -103,12 +104,23 @@ namespace ams::switch2::protocol {
     constexpr uint8_t CommandLed     = 0x09, SubcommandLedPattern    = 0x07;
     constexpr uint8_t CommandFeature = 0x0c, SubcommandFeatureMask   = 0x02, SubcommandFeatureEnable = 0x04;
 
+    constexpr uint8_t CommandPairing = 0x15, SubcommandPairingAddress = 0x01, SubcommandPairingConfirm = 0x02, SubcommandPairingStore = 0x03, SubcommandPairingKey = 0x04;
+
     constexpr uint8_t FeatureButtons = 0x01, FeatureSticks = 0x02;
 
     size_t BuildCommand(uint8_t *out, uint8_t command, uint8_t subcommand, const void *data, size_t size);
     size_t BuildMemoryRead(uint8_t *out, uint32_t address, uint8_t size);
     size_t BuildSetLeds(uint8_t *out, uint8_t pattern);
     size_t BuildFeatureCommand(uint8_t *out, uint8_t subcommand, uint8_t flags);
+
+    /* Makes the controller remember a console, so that it calls out for it when a button is pressed. In order: address, key, confirm, store. */
+    size_t BuildPairingAddress(uint8_t *out, const uint8_t host[6]);
+    size_t BuildPairingKey(uint8_t *out, const uint8_t key[16]);
+    size_t BuildPairingConfirm(uint8_t *out, const uint8_t challenge[16]);
+    size_t BuildPairingStore(uint8_t *out);
+
+    /* Compares the address from an advertisement with that of a console. */
+    bool IsHostAddress(const uint8_t advertised[6], const uint8_t host[6]);
 
     struct Response {
         uint8_t command, subcommand;

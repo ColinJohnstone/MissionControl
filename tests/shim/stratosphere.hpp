@@ -31,8 +31,9 @@ namespace ams {
         struct SdkMutex { constexpr SdkMutex() { } void lock() { } void unlock() { } };
         struct ThreadType { };
         enum EventClearMode { EventClearMode_AutoClear };
-        struct Event { Event(EventClearMode) { } void Signal() { } bool TimedWait(TimeSpan) { sim::Step(); return true; } };
+        struct Event { Event(EventClearMode) { } void Signal() { } void Clear() { } bool TimedWait(TimeSpan t) { if (t.ms > 100) return false; sim::Step(); return true; } };
         struct Tick { TimeSpan ToTimeSpan() const { return { sim::now_ms }; } }; inline Tick GetSystemTick() { return {}; }
+        inline void GenerateRandomBytes(void *p, size_t n) { std::memset(p, 0x5a, n); }
         inline void (*g_entry)(void *) = nullptr;
         inline Result CreateThread(ThreadType *, void (*f)(void *), void *, void *, size_t, int) { g_entry = f; return 0; }
         inline void SetThreadNamePointer(ThreadType *, const char *) { } inline void StartThread(ThreadType *) { }

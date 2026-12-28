@@ -43,7 +43,9 @@ namespace ams::mitm {
             },
             .switch2 = {
                 .enable = true,
-                .enable_log = true
+                .enable_log = true,
+                .remember = true,
+                .keep_connected = true
             }
         };
 
@@ -126,6 +128,10 @@ namespace ams::mitm {
                     ParseBoolean(value, &config->switch2.enable);
                 } else if (strcasecmp(name, "enable_log") == 0) {
                     ParseBoolean(value, &config->switch2.enable_log);
+                } else if (strcasecmp(name, "remember") == 0) {
+                    ParseBoolean(value, &config->switch2.remember);
+                } else if (strcasecmp(name, "keep_connected") == 0) {
+                    ParseBoolean(value, &config->switch2.keep_connected);
                 }
             } else {
                 return 0;

@@ -18,6 +18,7 @@
 #include "mcmitm_initialization.hpp"
 #include "mcmitm_config.hpp"
 #include "mcmitm_process_monitor.hpp"
+#include "switch2/switch2_manager.hpp"
 
 namespace ams {
 
@@ -124,6 +125,7 @@ namespace ams {
                 case 0:
                     pm_module.GetEventPointer()->Clear();
                     if (R_SUCCEEDED(pm_module.GetRequest(&pm_state, &pm_flags))) {
+                        switch2::NotifyPowerState(pm_state == psc::PmState_FullAwake);
                         switch (pm_state) {
                             case psc::PmState_ShutdownReady:
                                 shutdown = true;

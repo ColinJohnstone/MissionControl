@@ -42,6 +42,10 @@ namespace ams::switch2::protocol {
     constexpr Uuid128 ExtResponseUuidR    = {{ 0x64,0x0c,0xa5,0x8e,0x0e,0x88,0x41,0x0c,0xa7,0xf3,0x42,0x6f,0xaf,0x2b,0x69,0x0b }};
     constexpr Uuid128 ExtResponseUuidPro  = {{ 0x50,0x6d,0x9f,0x7d,0x42,0x78,0x4e,0x95,0xa5,0x49,0x32,0x6b,0xa7,0x76,0x57,0xe0 }};
 
+    constexpr Uuid128 VibrationUuidL      = {{ 0x28,0x93,0x26,0xcb,0xa4,0x71,0x48,0x5d,0xa8,0xf4,0x24,0x0c,0x14,0xf1,0x82,0x41 }};
+    constexpr Uuid128 VibrationUuidR      = {{ 0xfa,0x19,0xb0,0xfb,0xcd,0x1f,0x46,0xa7,0x84,0xa1,0xbb,0xb0,0x9e,0x00,0xc1,0x49 }};
+    constexpr Uuid128 VibrationUuidPro    = {{ 0xcc,0x48,0x3f,0x51,0x92,0x58,0x42,0x7d,0xa9,0x39,0x63,0x0c,0x31,0xf7,0x2b,0x05 }};
+
     constexpr Uuid128 NativeReportUuidL   = {{ 0xcc,0x1b,0xbb,0xb5,0x73,0x54,0x4d,0x32,0xa7,0x16,0xa8,0x1c,0xb2,0x41,0xa3,0x2a }};
     constexpr Uuid128 NativeReportUuidR   = {{ 0xd5,0xa9,0xe0,0x1e,0x2f,0xfc,0x4c,0xca,0xb2,0x0c,0x8b,0x67,0x14,0x2b,0xf4,0x42 }};
     constexpr Uuid128 NativeReportUuidPro = {{ 0x74,0x92,0x86,0x6c,0xec,0x3e,0x46,0x19,0x82,0x58,0x32,0x75,0x5f,0xfc,0xc0,0xf8 }};
@@ -70,6 +74,8 @@ namespace ams::switch2::protocol {
         RawStick left, right;
         uint16_t battery_mv;
         uint8_t  charge_state;
+        bool     has_motion;         /* false until the sensors deliver something */
+        int16_t  accel[3], gyro[3];  /* x right, y forward, z up; 8G and 2000 degrees per second at 32767 */
     };
 
     struct StickCalibration {
@@ -106,7 +112,10 @@ namespace ams::switch2::protocol {
 
     constexpr uint8_t CommandPairing = 0x15, SubcommandPairingAddress = 0x01, SubcommandPairingConfirm = 0x02, SubcommandPairingStore = 0x03, SubcommandPairingKey = 0x04;
 
-    constexpr uint8_t FeatureButtons = 0x01, FeatureSticks = 0x02;
+    constexpr uint8_t CommandVibration = 0x0a, SubcommandPlaySample = 0x02, SubcommandVibrationData = 0x08;
+    constexpr uint8_t SampleConnected  = 0x03;
+
+    constexpr uint8_t FeatureButtons = 0x01, FeatureSticks = 0x02, FeatureMotion = 0x04, FeatureRumble = 0x20;
 
     size_t BuildCommand(uint8_t *out, uint8_t command, uint8_t subcommand, const void *data, size_t size);
     size_t BuildMemoryRead(uint8_t *out, uint32_t address, uint8_t size);
@@ -118,6 +127,16 @@ namespace ams::switch2::protocol {
     size_t BuildPairingKey(uint8_t *out, const uint8_t key[16]);
     size_t BuildPairingConfirm(uint8_t *out, const uint8_t challenge[16]);
     size_t BuildPairingStore(uint8_t *out);
+
+    size_t BuildVibrationSetup(uint8_t *out);
+    size_t BuildPlaySample(uint8_t *out, uint8_t sample);
+
+    /* Vibration goes to a characteristic of its own. Packet layout and strength limit as found in SDL (SDL_hidapi_switch2.c, zlib license). */
+    constexpr size_t VibrationReportSize = 0x2a;
+    struct Vibration { uint16_t low, high; };   /* amplitudes, 0xffff being the strongest a game can ask for */
+    const Uuid128 &GetVibrationUuid(uint16_t pid);
+    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right);
+    Vibration MakeVibration(float low, float high);
 
     /* Compares the address from an advertisement with that of a console. */
     bool IsHostAddress(const uint8_t advertised[6], const uint8_t host[6]);

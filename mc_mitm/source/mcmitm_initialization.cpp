@@ -29,6 +29,7 @@
 #include "bluetooth_mitm/bluetooth/bluetooth_ble.hpp"
 #include "usb/mc_usb_handler.hpp"
 #include "switch2/switch2_manager.hpp"
+#include "hid_mitm/hidmitm_module.hpp"
 
 namespace ams::mitm {
 
@@ -129,6 +130,9 @@ namespace ams::mitm {
         // Launch additional modules
         ams::usb::Launch();
         ams::switch2::Launch();
+        if (GetGlobalConfig()->switch2.enable && GetGlobalConfig()->general.enable_rumble) {
+            ams::mitm::hid::Launch();
+        }
 
         // Wait for initialisation thread to terminate
         os::WaitThread(&init_thread);
@@ -138,6 +142,7 @@ namespace ams::mitm {
     void WaitModules() {
         ams::usb::WaitFinished();
         ams::mc::WaitFinished();
+        ams::mitm::hid::WaitFinished();
         ams::mitm::btm::WaitFinished();
         ams::mitm::bluetooth::WaitFinished();
     }

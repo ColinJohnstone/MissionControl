@@ -81,18 +81,30 @@ int main(int argc, char **argv) {
     uint8_t rev[16]; for (int i = 0; i < 16; ++i) rev[i] = CommandUuid.b[15 - i];
     CHECK(UuidEquals(rev, 16, CommandUuid) && UuidEquals(CommandUuid.b, 16, CommandUuid) && !UuidEquals(rev, 16, ServiceUuid) && !UuidEquals(rev, 2, CommandUuid));
 
+    /* Vibration, compared with the encoder in SDL for every strength. */
+    for (uint32_t amp = 0; amp <= 0xffff; amp += 0x101) {
+        uint8_t out[VibrationReportSize]; BuildVibrationReport(out, ProductIdProController2, 0x23, { uint16_t(amp), uint16_t(0xffff - amp) }, { 0, uint16_t(amp) });
+        const auto sdl = [](uint16_t hf, uint16_t ha, uint16_t lf, uint16_t la, uint8_t *d) { d[0] = hf & 0xff; d[1] = ((ha >> 4) & 0xfc) | ((hf >> 8) & 3); d[2] = (ha >> 12) | (lf << 4); d[3] = (la & 0xc0) | ((lf >> 4) & 0x3f); d[4] = la >> 8; };
+        uint8_t want[42] = {}; want[1] = want[0x11] = 0x53; sdl(0x187, (0xffff - amp) * 29000 / 0xffff, 0x112, amp * 29000 / 0xffff, want + 2); sdl(0x187, amp * 29000 / 0xffff, 0x112, 0, want + 0x12);
+        CHECK(std::memcmp(out, want, 42) == 0);
+        BuildVibrationReport(out, ProductIdJoyCon2Right, 0, { 1, 2 }, { uint16_t(amp), 0 }); std::memset(want, 0, 42); want[1] = 0x50; sdl(0x187, 0, 0x112, amp * 29000 / 0xffff, want + 2); CHECK(std::memcmp(out, want, 42) == 0);
+    }
+    { const float nan = __builtin_nanf(""); const Vibration v = MakeVibration(nan, 7.0f), w = MakeVibration(-1.0f, 0.5f); CHECK(v.low == 0 && v.high == 0xffff && w.low == 0 && w.high == 0x7fff); }
+
     /* Optional: every input report from a real capture, 63 bytes each. */
     if (argc > 1) {
-        std::FILE *f = std::fopen(argv[1], "rb"); uint8_t buf[63]; InputReport in; unsigned n = 0, pressed = 0, moved = 0; uint32_t last = 0;
+        std::FILE *f = std::fopen(argv[1], "rb"); uint8_t buf[63]; InputReport in; unsigned still = 0, with_motion = 0, n = 0, pressed = 0, moved = 0; uint32_t last = 0;
         auto left = Hex("b367832e665e3a065f"), right = Hex("2c0884d165632a2662"); StickCalibration cl, cr;
         CHECK(ParseStickCalibration(left.data(), &cl) && ParseStickCalibration(right.data(), &cr));
         while (f && std::fread(buf, 1, sizeof(buf), f) == sizeof(buf)) {
             CHECK(ParseInputReport05(buf, sizeof(buf), &in) && in.counter > last); last = in.counter;
             auto l = NormalizeStick(in.left, cl), rr = NormalizeStick(in.right, cr);
             moved += (l.x || l.y || rr.x || rr.y); pressed += in.buttons != 0; ++n;
+            const double g2 = (double(in.accel[0]) * in.accel[0] + double(in.accel[1]) * in.accel[1] + double(in.accel[2]) * in.accel[2]) / (4096.0 * 4096.0); still += in.has_motion && g2 > 0.8 && g2 < 1.25; with_motion += in.has_motion;
             if (in.buttons && pressed == 1) std::printf("first button press: %08x\n", in.buttons);
         }
         std::printf("%u reports, %u with buttons, %u with stick movement, battery %u mV\n", n, pressed, moved, in.battery_mv);
+        std::printf("%u with motion, %u of them near 1 G\n", with_motion, still); CHECK(with_motion > n * 9 / 10 && still > with_motion / 2);
         CHECK(n > 0 && moved == 0);
     }
 

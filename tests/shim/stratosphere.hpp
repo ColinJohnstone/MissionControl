@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,7 +26,7 @@ namespace ams {
     #define R_SUCCEED() return ::ams::ResultSuccess()
     template<class F> struct Exit { F f; ~Exit() { f(); } }; struct Tag { template<class F> Exit<F> operator+(F f) { return { f }; } };
     #define ON_RESULT_FAILURE if (false)
-    struct TimeSpan { long long ms; long long GetMilliSeconds() const { return ms; } static TimeSpan FromMilliSeconds(long long m) { return { m }; } };
+    struct TimeSpan { long long ms; long long GetMilliSeconds() const { return ms; } long long GetMicroSeconds() const { return ms * 1000; } static TimeSpan FromMilliSeconds(long long m) { return { m }; } };
     namespace os {
         constexpr size_t ThreadStackAlignment = 0x1000, MemoryPageSize = 0x1000;
         struct SdkMutex { constexpr SdkMutex() { } void lock() { } void unlock() { } };

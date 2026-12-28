@@ -60,6 +60,9 @@ namespace ams::switch2 {
         constexpr s64    ListenAfterConnectMs = 30'000;  /* how long to wait for further known controllers once one is connected */
         constexpr s64    ListenQuietMs        = 4'000;   /* stay out of the way while the system sets up Bluetooth */
         constexpr s64    ListenStartMs        = 12'000;
+        constexpr s64    VibrationIntervalMs  = 12;      /* a vibration fades out unless it's repeated */
+        constexpr s64    VibrationTimeoutMs   = 3'000;   /* in case a game leaves without switching it off */
+        constexpr s64    PlayerUpdateMs       = 1'000;
         constexpr u16    FastInterval = 6, SafeInterval = 12;   /* in units of 1.25ms */
 
         /* Arbitrary UUID identifying us as a GATT client. */
@@ -225,6 +228,41 @@ namespace ams::switch2 {
         constinit u8 g_host_address[6] = {};
         constinit bool g_host_address_known = false;
 
+        /* What games want the controllers to do, by player and motor. */
+        struct VibrationSlot { Vibration value; s64 updated; };
+        constexpr size_t MaxPlayers = 8;
+        constinit os::SdkMutex g_vibration_lock;
+        constinit VibrationSlot g_vibration[MaxPlayers][2] = {};
+        constinit std::atomic<u32> g_vibration_calls = 0;
+
+        bool IsRumbleEnabled() { return mitm::GetGlobalConfig()->general.enable_rumble; }
+        bool IsMotionEnabled() { return mitm::GetGlobalConfig()->general.enable_motion; }
+
+        /* A player number of -1 stands for any. */
+        Vibration GetVibration(int player, size_t motor, s64 now) {
+            std::scoped_lock lk(g_vibration_lock);
+            Vibration out = {};
+            for (size_t i = 0; i < MaxPlayers; ++i) {
+                const VibrationSlot &slot = g_vibration[i][motor];
+                if ((player < 0 || static_cast<size_t>(player) == i) && now < slot.updated + VibrationTimeoutMs) {
+                    out.low  = std::max(out.low, slot.value.low);
+                    out.high = std::max(out.high, slot.value.high);
+                }
+            }
+            return out;
+        }
+
+        /* The player lights of the console's own controllers, which is how virtual ones are told who they belong to. */
+        int GetPlayerFromLights(u8 lights) {
+            constexpr u8 Patterns[MaxPlayers] = { 0x1, 0x3, 0x7, 0xf, 0x9, 0x5, 0xd, 0x6 };
+            for (size_t i = 0; i < MaxPlayers; ++i) {
+                if (Patterns[i] == (lights & 0xf)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
         bool IsRememberingEnabled() { return mitm::GetGlobalConfig()->switch2.remember; }
 
         void FetchHostAddress() {
@@ -378,7 +416,9 @@ namespace ams::switch2 {
             PairStore,
             SetLeds,
             SetFeatureMask,
+            SetUpVibration,
             EnableFeatures,
+            PlayConnected,
             SubscribeInput,
             Running,
         };
@@ -386,7 +426,7 @@ namespace ams::switch2 {
         constexpr const char *StepNames[] = {
             "Idle", "Connecting", "ConfigureMtu", "Discover", "SubscribeResponse", "SubscribeExtResponse", "ReadFactoryInfo",
             "ReadPrimaryCalibration", "ReadSecondaryCalibration", "ReadUserCalibration",
-            "PairAddress", "PairKey", "PairConfirm", "PairStore", "SetLeds", "SetFeatureMask", "EnableFeatures", "SubscribeInput", "Running",
+            "PairAddress", "PairKey", "PairConfirm", "PairStore", "SetLeds", "SetFeatureMask", "SetUpVibration", "EnableFeatures", "PlayConnected", "SubscribeInput", "Running",
         };
 
         Result EnsureHdls() {
@@ -418,6 +458,21 @@ namespace ams::switch2 {
                 u32 m_body_color = 0xff232323, m_button_color = 0xffa0a0a0, m_grip_color = 0xff323232;
 
                 bool m_attached = false;
+                /* The system drops virtual controllers when it rearranges players. They come back at the press of a button, like any other controller. */
+                bool m_dropped = false, m_released = false;
+                s64 m_attach_after = 0;
+
+                int m_player = -1;
+                u8 m_lights = 0;
+                Vibration m_sent_left = {}, m_sent_right = {};
+                s64 m_vibration_sent = 0;
+                int m_silences = 0;     /* how often to repeat that there's no vibration, in case it gets lost */
+                u8 m_vibration_sequence = 0;
+                u32 m_vibration_errors = 0;
+
+                s64 m_motion_us = 0;
+                float m_gyro_bias[3] = {}, m_angle[3] = {};
+                bool m_bias_known = false;
                 HiddbgHdlsHandle m_handle = {};
                 u32 m_report_count = 0, m_last_buttons = 0;
                 Result m_last_state_result = ResultSuccess();
@@ -548,6 +603,8 @@ namespace ams::switch2 {
                         case Step::PairStore:                expected = response.command == CommandPairing && response.subcommand == SubcommandPairingStore; break;
                         case Step::SetLeds:                  expected = response.command == CommandLed; break;
                         case Step::SetFeatureMask:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureMask; break;
+                        case Step::SetUpVibration:           expected = response.command == CommandVibration && response.subcommand == SubcommandVibrationData; break;
+                        case Step::PlayConnected:            expected = response.command == CommandVibration && response.subcommand == SubcommandPlaySample; break;
                         case Step::EnableFeatures:           expected = response.command == CommandFeature && response.subcommand == SubcommandFeatureEnable; break;
                         default: break;
                     }
@@ -654,8 +711,58 @@ namespace ams::switch2 {
                         m_last_buttons = report.buttons;
                     }
 
+                    if (m_dropped) {
+                        constexpr u32 AnyButton = 0x03ffffff;
+                        const bool pressed = (report.buttons & AnyButton) != 0;
+                        m_released = m_released || !pressed;
+                        if (pressed && m_released && NowMs() >= m_attach_after) {
+                            this->AttachDevice();
+                        }
+                    }
                     if (m_attached) {
                         this->UpdateState(report);
+                    }
+                }
+
+                HiddbgHdlsHandle GetHandle() const { return m_handle; }
+                bool IsAttached() const { return m_attached; }
+
+                void SetLights(u8 lights) {
+                    lights &= 0xf;
+                    if (m_step != Step::Running || lights == 0 || lights == m_lights) {
+                        return;
+                    }
+                    m_lights = lights;
+                    m_player = GetPlayerFromLights(lights);
+                    u8 command[MaxCommandSize];
+                    const size_t size = BuildSetLeds(command, lights);
+                    const Result rc = this->Write(CommandUuid, command, size);
+                    log::Write("[%zu] player lights %x, player %d: 0x%x", m_index, lights, m_player + 1, rc.GetValue());
+                }
+
+                void UpdateVibration(s64 now) {
+                    if (m_step != Step::Running || !IsRumbleEnabled()) {
+                        return;
+                    }
+                    const Vibration left  = m_attached ? GetVibration(m_player, 0, now) : Vibration{};
+                    const Vibration right = m_attached ? GetVibration(m_player, 1, now) : Vibration{};
+                    const bool silent = (left.low | left.high | right.low | right.high) == 0;
+                    if (!silent) {
+                        m_silences = 3;
+                    }
+                    if (m_silences == 0 || now < m_vibration_sent + VibrationIntervalMs) {
+                        return;
+                    }
+                    if (silent) {
+                        --m_silences;
+                    }
+                    m_vibration_sent = now;
+
+                    u8 report[VibrationReportSize];
+                    BuildVibrationReport(report, m_pid, m_vibration_sequence++, left, right);
+                    const Result rc = this->Write(GetVibrationUuid(m_pid), report, sizeof(report));
+                    if (R_FAILED(rc) && m_vibration_errors++ < 5) {
+                        log::Write("[%zu] vibration not sent: 0x%x", m_index, rc.GetValue());
                     }
                 }
 
@@ -764,6 +871,9 @@ namespace ams::switch2 {
                             next = Step::SetLeds;
                         }
                     }
+                    if ((next == Step::SetUpVibration || next == Step::PlayConnected) && !IsRumbleEnabled()) {
+                        next = static_cast<Step>(static_cast<u8>(next) + 1);
+                    }
                     this->Begin(next);
                 }
 
@@ -778,6 +888,10 @@ namespace ams::switch2 {
                     } else {
                         this->Issue();
                     }
+                }
+
+                static u8 GetFeatures() {
+                    return FeatureButtons | FeatureSticks | (IsMotionEnabled() ? FeatureMotion : 0) | (IsRumbleEnabled() ? FeatureRumble : 0);
                 }
 
                 void Issue() {
@@ -802,18 +916,24 @@ namespace ams::switch2 {
                         case Step::PairConfirm:              os::GenerateRandomBytes(random, sizeof(random)); size = BuildPairingConfirm(command, random); break;
                         case Step::PairStore:                size = BuildPairingStore(command); break;
                         case Step::SetLeds:                  size = BuildSetLeds(command, 1u << m_index); break;
-                        case Step::SetFeatureMask:           size = BuildFeatureCommand(command, SubcommandFeatureMask, FeatureButtons | FeatureSticks); break;
-                        case Step::EnableFeatures:           size = BuildFeatureCommand(command, SubcommandFeatureEnable, FeatureButtons | FeatureSticks); break;
+                        case Step::SetFeatureMask:           size = BuildFeatureCommand(command, SubcommandFeatureMask, GetFeatures()); break;
+                        case Step::SetUpVibration:           size = BuildVibrationSetup(command); break;
+                        case Step::PlayConnected:            size = BuildPlaySample(command, SampleConnected); break;
+                        case Step::EnableFeatures:           size = BuildFeatureCommand(command, SubcommandFeatureEnable, GetFeatures()); break;
                         default: return;
                     }
 
                     if (size) {
-                        const BtdrvGattId service = MakeGattId(ServiceUuid), characteristic = MakeGattId(CommandUuid);
-                        rc = btdrvWriteGattCharacteristic(m_conn_id, true, &service, &characteristic, command, size, 0, false);
+                        rc = this->Write(CommandUuid, command, size);
                     }
                     if (R_FAILED(rc)) {
                         log::Write("[%zu] %s: request failed 0x%x", m_index, StepNames[static_cast<u8>(m_step)], rc.GetValue());
                     }
+                }
+
+                Result Write(const Uuid128 &uuid, const u8 *data, size_t size) {
+                    const BtdrvGattId service = MakeGattId(ServiceUuid), characteristic = MakeGattId(uuid);
+                    R_RETURN(btdrvWriteGattCharacteristic(m_conn_id, true, &service, &characteristic, data, size, 0, false));
                 }
 
                 Result Subscribe(const Uuid128 &uuid) {
@@ -885,7 +1005,14 @@ namespace ams::switch2 {
                         this->Abort("couldn't create virtual controllers");
                         return;
                     }
+                    if (!this->AttachDevice()) {
+                        this->Abort("couldn't create virtual controller");
+                        return;
+                    }
+                    g_extend_scan = true;
+                }
 
+                bool AttachDevice() {
                     HiddbgHdlsDeviceInfo info = {};
                     info.deviceType         = m_pid == ProductIdJoyCon2Left ? HidDeviceType_JoyLeft2 : m_pid == ProductIdJoyCon2Right ? HidDeviceType_JoyRight1 : HidDeviceType_FullKey3;
                     info.npadInterfaceType  = HidNpadInterfaceType_Bluetooth;
@@ -894,14 +1021,50 @@ namespace ams::switch2 {
                     info.colorLeftGrip      = m_grip_color;
                     info.colorRightGrip     = m_grip_color;
 
-                    rc = hiddbgAttachHdlsVirtualDevice(&m_handle, &info);
+                    const Result rc = hiddbgAttachHdlsVirtualDevice(&m_handle, &info);
                     log::Write("[%zu] attach virtual controller: 0x%x", m_index, rc.GetValue());
+                    m_attach_after = NowMs() + 500;
                     if (R_FAILED(rc)) {
-                        this->Abort("couldn't create virtual controller");
-                        return;
+                        return false;
                     }
                     m_attached = true;
-                    g_extend_scan = true;
+                    m_dropped  = false;
+                    m_lights   = 0;
+                    m_player   = -1;
+                    m_last_state_result = ResultSuccess();
+                    return true;
+                }
+
+                void UpdateMotion(const InputReport &report, HiddbgHdlsState *state) {
+                    const s64 now = os::GetSystemTick().ToTimeSpan().GetMicroSeconds();
+                    const s64 last = std::exchange(m_motion_us, now), elapsed = last != 0 ? now - last : 0;
+                    if (!IsMotionEnabled() || !report.has_motion) {
+                        return;
+                    }
+
+                    /* Follow the small offset the gyroscope has while lying still. */
+                    constexpr float StillRange = 20.0f, BiasRate = 0.002f;
+                    bool still = true;
+                    for (size_t i = 0; i < 3; ++i) {
+                        still = still && std::abs(report.gyro[i] - m_gyro_bias[i]) < StillRange + (m_bias_known ? 0.0f : 60.0f);
+                    }
+                    for (size_t i = 0; i < 3; ++i) {
+                        if (still) {
+                            m_gyro_bias[i] += (report.gyro[i] - m_gyro_bias[i]) * (m_bias_known ? BiasRate : 1.0f);
+                        }
+                        /* In turns, as the system counts them. */
+                        const float turns_per_second = (report.gyro[i] - m_gyro_bias[i]) * (2000.0f / 32767.0f / 360.0f);
+                        if (elapsed > 0 && elapsed < 100'000) {
+                            m_angle[i] += turns_per_second * elapsed / 1'000'000.0f;
+                        }
+                    }
+                    m_bias_known = m_bias_known || still;
+
+                    /* The system expects the direction of gravity, the sensor reports what is holding the controller up. */
+                    constexpr float G = 8.0f / 32767.0f;
+                    state->six_axis_sensor_acceleration = { -report.accel[0] * G, -report.accel[1] * G, -report.accel[2] * G };
+                    state->six_axis_sensor_angle        = { m_angle[0], m_angle[1], m_angle[2] };
+                    state->attribute = HiddbgHdlsAttribute_HasVirtualSixAxisSensorAcceleration | HiddbgHdlsAttribute_HasVirtualSixAxisSensorAngle;
                 }
 
                 void UpdateState(const InputReport &report) {
@@ -935,6 +1098,7 @@ namespace ams::switch2 {
                         const Stick stick = NormalizeStick(report.right, m_right_calibration);
                         state.analog_stick_r = { stick.x, stick.y };
                     }
+                    this->UpdateMotion(report, &state);
                     state.battery_level = m_power.level;
                     state.flags = (m_power.powered ? BIT(0) : 0) | (m_power.charging ? BIT(1) : 0);
 
@@ -942,6 +1106,12 @@ namespace ams::switch2 {
                     if (rc.GetValue() != m_last_state_result.GetValue()) {
                         log::Write("[%zu] set state: 0x%x", m_index, rc.GetValue());
                         m_last_state_result = rc;
+                    }
+                    if (R_FAILED(rc)) {
+                        log::Write("[%zu] the system dropped the virtual controller, press a button to bring it back", m_index);
+                        m_attached = false;
+                        m_dropped  = true;
+                        m_released = false;
                     }
                 }
         };
@@ -958,6 +1128,8 @@ namespace ams::switch2 {
                 u32 m_last_call = 0, m_repeats = 0;
                 s64 m_started = 0, m_listen_until = 0;
                 bool m_listening = false, m_was_awake = true;
+                s64 m_next_player_update = 0;
+                bool m_logged_vibration = false;
                 u32 m_scan_results = 0;
 
                 int m_register_attempts = 0;
@@ -1027,6 +1199,15 @@ namespace ams::switch2 {
                         controller.Tick(now);
                         controller.LogStatistics(now);
                         controller.RequestPowerInfo(now);
+                    }
+
+                    if (now >= m_next_player_update) {
+                        m_next_player_update = now + PlayerUpdateMs;
+                        UpdatePlayers();
+                    }
+                    if (const u32 calls = g_vibration_calls; calls > 0 && !m_logged_vibration) {
+                        m_logged_vibration = true;
+                        log::Write("a game is using vibration");
                     }
 
                     if (g_extend_scan.exchange(false)) {
@@ -1177,6 +1358,24 @@ namespace ams::switch2 {
                     g_inquiry = Inquiry::None;
                     log::Write("our turn to search is over");
                     bluetooth::core::InjectInquiryStatus(false, 0);
+                }
+
+                /* Finds out which player each controller belongs to. */
+                static void UpdatePlayers() {
+                    if (std::none_of(std::begin(g_controllers), std::end(g_controllers), [](const Controller &c) { return c.IsAttached(); })) {
+                        return;
+                    }
+                    static constinit HiddbgHdlsStateList s_list = {};
+                    if (R_FAILED(hiddbgDumpHdlsStates(g_hdls_session, &s_list))) {
+                        return;
+                    }
+                    for (s32 i = 0; i < std::min<s32>(s_list.total_entries, util::size(s_list.entries)); ++i) {
+                        for (auto &controller : g_controllers) {
+                            if (controller.IsAttached() && controller.GetHandle().handle == s_list.entries[i].handle.handle) {
+                                controller.SetLights(s_list.entries[i].state.indicator);
+                            }
+                        }
+                    }
                 }
 
                 static void CloseAll(const char *reason) {
@@ -1468,7 +1667,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 8), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 9), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1480,6 +1679,7 @@ namespace ams::switch2 {
                 g_wake_event.TimedWait(TimeSpan::FromMilliSeconds(TickIntervalMs));
                 for (auto &controller : g_controllers) {
                     controller.PollInput();
+                    controller.UpdateVibration(NowMs());
                 }
                 while (g_queue.Pop(&s_event)) {
                     g_manager.HandleEvent(s_event);
@@ -1788,6 +1988,27 @@ namespace ams::switch2 {
 
         Submit(event);
         return true;
+    }
+
+    void SetVibration(u32 handle, float low, float high) {
+        const u32 style = handle & 0xff, player = (handle >> 8) & 0xff;
+        u32 motor = (handle >> 16) & 0xff;
+        /* A single Joy-Con has just the one. */
+        constexpr u32 StyleLeft = 6, StyleRight = 7;
+        motor = style == StyleLeft ? 0 : style == StyleRight ? 1 : motor;
+        if (!g_launched || player >= MaxPlayers || motor > 1) {
+            return;
+        }
+        {
+            std::scoped_lock lk(g_vibration_lock);
+            g_vibration[player][motor] = { MakeVibration(low, high), NowMs() };
+        }
+        ++g_vibration_calls;
+    }
+
+    void StopVibration() {
+        std::scoped_lock lk(g_vibration_lock);
+        std::memset(g_vibration, 0, sizeof(g_vibration));
     }
 
     void NotifyPowerState(bool awake) {

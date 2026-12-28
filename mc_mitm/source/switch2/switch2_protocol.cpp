@@ -94,6 +94,15 @@ namespace ams::switch2::protocol {
         out->right        = ReadPacked12(data + 0xd);
         out->battery_mv   = Read16(data + 0x1f);
         out->charge_state = data[0x21];
+
+        out->has_motion = false;
+        if (size >= 0x3c) {
+            for (size_t i = 0; i < 3; ++i) {
+                out->accel[i] = static_cast<int16_t>(Read16(data + 0x30 + 2 * i));
+                out->gyro[i]  = static_cast<int16_t>(Read16(data + 0x36 + 2 * i));
+                out->has_motion = out->has_motion || out->accel[i] != 0;
+            }
+        }
         return true;
     }
 
@@ -198,6 +207,50 @@ namespace ams::switch2::protocol {
     size_t BuildPairingStore(uint8_t *out) {
         const uint8_t data[1] = {};
         return BuildCommand(out, CommandPairing, SubcommandPairingStore, data, sizeof(data));
+    }
+
+    size_t BuildVibrationSetup(uint8_t *out) {
+        const uint8_t data[20] = { 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x35, 0x00, 0x46 };
+        return BuildCommand(out, CommandVibration, SubcommandVibrationData, data, sizeof(data));
+    }
+
+    size_t BuildPlaySample(uint8_t *out, uint8_t sample) {
+        const uint8_t data[4] = { sample };
+        return BuildCommand(out, CommandVibration, SubcommandPlaySample, data, sizeof(data));
+    }
+
+    const Uuid128 &GetVibrationUuid(uint16_t pid) {
+        return pid == ProductIdJoyCon2Left ? VibrationUuidL : pid == ProductIdJoyCon2Right ? VibrationUuidR : VibrationUuidPro;
+    }
+
+    Vibration MakeVibration(float low, float high) {
+        /* Written so that anything that isn't a sensible number ends up as silence. */
+        const auto convert = [](float value) -> uint16_t { return value > 0.0f ? static_cast<uint16_t>((value < 1.0f ? value : 1.0f) * 65535.0f) : 0; };
+        return { convert(low), convert(high) };
+    }
+
+    void BuildVibrationReport(uint8_t out[VibrationReportSize], uint16_t pid, uint8_t sequence, Vibration left, Vibration right) {
+        /* The motors can be driven harder than is good for them. */
+        constexpr uint32_t MaxAmplitude = 29000;
+        constexpr uint16_t HighFrequency = 0x187, LowFrequency = 0x112;
+
+        const auto encode = [&](uint8_t *dst, Vibration vibration) {
+            const uint32_t high = vibration.high * MaxAmplitude / 0xffff, low = vibration.low * MaxAmplitude / 0xffff;
+            dst[0] = 0x50 | (sequence & 0xf);
+            dst[1] = HighFrequency & 0xff;
+            dst[2] = ((high >> 4) & 0xfc) | (HighFrequency >> 8);
+            dst[3] = (high >> 12) | ((LowFrequency & 0xf) << 4);
+            dst[4] = (low & 0xc0) | (LowFrequency >> 4);
+            dst[5] = low >> 8;
+        };
+
+        std::memset(out, 0, VibrationReportSize);
+        if (pid == ProductIdProController2) {
+            encode(out + 0x01, left);
+            encode(out + 0x11, right);
+        } else {
+            encode(out + 0x01, pid == ProductIdJoyCon2Left ? left : right);
+        }
     }
 
     bool IsHostAddress(const uint8_t advertised[6], const uint8_t host[6]) {

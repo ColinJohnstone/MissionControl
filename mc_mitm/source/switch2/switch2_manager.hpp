@@ -35,6 +35,10 @@ namespace ams::switch2 {
     /* Called from the Bluetooth core event thread for every BLE event. Returns true if the event was ours and must not reach btm. */
     bool HandleBleEvent(bluetooth::BleEventType type, const bluetooth::BleEventInfo *info);
 
+    /* Called when a game sets the vibration of a controller. The handle is that of the hid service: style, player and motor (0 left, 1 right). */
+    void SetVibration(u32 handle, float low, float high);
+    void StopVibration();
+
     /* Called when the console wakes up or prepares for sleep or shutdown. Our connections are closed by the time this returns. */
     void NotifyPowerState(bool awake);
 

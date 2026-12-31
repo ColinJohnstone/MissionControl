@@ -8,9 +8,17 @@ namespace ams::bluetooth { using Address = ::BtdrvAddress; using BleEventType = 
 struct MotionSeen { size_t player = 99; int sensor = -1; unsigned count = 0; ams::switch2::motion::Sample last = {}; };
 namespace ams::mitm::hid { enum Sensor { FullKey, JoyLeft, JoyRight }; } inline MotionSeen g_motion;
 namespace ams::mitm::hid::shared_memory { inline void AddMotion(size_t p, Sensor s, const switch2::motion::Sample &m) { g_motion.player = p; g_motion.sensor = s; g_motion.last = m; ++g_motion.count; } inline void LogMotion() { } }
-namespace ams::mitm { struct Config { struct { bool enable_rumble = true, enable_motion = true; } general; struct { bool enable = true, enable_log = true, remember = true; } switch2; }; inline Config g_config; inline Config *GetGlobalConfig() { return &g_config; } inline void WaitInitialized() { } }
+namespace ams::mitm { struct Config { struct { bool enable_rumble = true, enable_motion = true; } general; struct { bool enable = true, enable_log = true, remember = true, native_pro_controller = false; } switch2; }; inline Config g_config; inline Config *GetGlobalConfig() { return &g_config; } inline void WaitInitialized() { } }
 namespace ams::utils { inline bool BluetoothAddressCompare(BtdrvAddress a, BtdrvAddress b) { return !std::memcmp(&a, &b, sizeof(a)); } }
 #include "switch2_protocol.hpp"
+/* The driver itself has its own test. Here it's about when the system gets to see it. */
+struct Native { bool available = true, fails = false; int added = 0, removed = 0, updates = 0; bool listed = false; u8 lights = 0; ams::switch2::protocol::InputReport last = {}; ams::switch2::vibration::Queue motors[2]; }; inline Native g_native;
+namespace ams::mitm::btm::condition { inline bool IsAvailable() { return g_native.available; } }
+namespace ams::controller {
+    struct Switch2ProController { ams::bluetooth::Address address; os::SdkMutex lock; Switch2ProController(ams::bluetooth::Address a, const switch2::protocol::StickCalibration &, const switch2::protocol::StickCalibration &) : address(a) { } void Update(const switch2::protocol::InputReport &r) { if (!g_native.listed) __builtin_trap(); g_native.last = r; ++g_native.updates; } os::SdkMutex &GetVibrationLock() { return lock; } switch2::vibration::Queue *GetMotors() { return g_native.motors; } u8 GetLights() const { return g_native.lights; } };
+    inline Result AttachVirtualHandler(std::shared_ptr<Switch2ProController>) { if (g_native.listed) __builtin_trap(); if (g_native.fails) return 0x202; g_native.listed = true; ++g_native.added; return 0; }
+    inline void RemoveVirtualHandler(ams::bluetooth::Address a) { if (!g_native.listed || a.address[0] != 0x98) __builtin_trap(); g_native.listed = false; ++g_native.removed; }
+}
 #include "manager_header.inc"
 #include "switch2_storage.hpp"
 namespace ams::switch2::storage { static KnownControllers g_file = {}; static int g_saves = 0; void Load(KnownControllers *o) { *o = g_file; } bool Save(const KnownControllers &k) { g_file = k; ++g_saves; return true; } }
@@ -169,9 +177,38 @@ static int g_btm_sessions = 0; ::Result btmInitialize(void) { ++g_btm_sessions; 
 ::Result hiddbgDumpHdlsStates(HiddbgHdlsSessionId, HiddbgHdlsStateList *l) { *l = {}; l->total_entries = 2; l->entries[0].handle.handle = 1; l->entries[0].state.indicator = 1; if (g.attached) { l->entries[1].handle.handle = 9; l->entries[1].state.indicator = g.indicator; } return 0; }
 ::Result hiddbgSetHdlsState(HiddbgHdlsHandle h, const HiddbgHdlsState *s) { if (g.drop_device) { g.drop_device = false; g.attached = false; return 0x1c24ca; } CHECK(g.attached && h.handle == 9); g.state = *s; ++g.states; return 0; }
 }
+/* The Pro Controller 2 as a regular controller instead of a hid:dbg one. */
+static int RunNative(int n) {
+    static const char *names[] = { "regular controller: connect, use, rumble", "regular controller: drops out, then pairs again", "regular controller: the system disconnects it", "regular controller: sleep and wake up", "regular controller: system didn't ask for its controllers yet, falls back", "regular controller: can't be set up, falls back", "regular controller: Joy-Con 2 still use the other way", "regular controller: lost without notice", "regular controller: C button changes the rumble mode" };
+    if (n >= (int)std::size(names)) return -1;
+    std::printf("%s\n", names[n]);
+    mitm::g_config.switch2.native_pro_controller = true; g.refuse_register = true; g.system_clients = 4; g.end = 50'000; g_native.lights = 1;
+    if (n == 1) g.reports_until_drop = 100; if (n == 4) g_native.available = false; if (n == 5) g_native.fails = true; if (n == 6) g.pid = 0x2067, g.padded = false; if (n == 7) g.silent_drop = true, g.reports_until_drop = 100;
+    Clients(true); switch2::Launch(); g_inq.open = true;
+    const bool native = n < 4 || n > 6;
+    g.on_step = [n] {
+        const auto t = sim::now_ms;
+        if (n == 0 && t > 15'000 && t < 18'000 && t % 60 == 0) for (auto &m : g_native.motors) m.Push({ 20000, 0, 400, 480 }, t), switch2::NotifyVibration();
+        if (n == 0 && t > 18'000 && g.calls == 0) { ++g.calls; CHECK(g.vib_loud > 40 && g.lights == 1); for (auto &m : g_native.motors) m.Push({}, t); g_native.lights = 2; }
+        if (n == 2 && t > 20'000 && g.calls == 0) { ++g.calls; CloseScreen(); BtdrvAddress other = { { 1, 2, 3, 4, 5, 6 } }; switch2::RequestDisconnect(other); CHECK(g_native.listed); switch2::RequestDisconnect({ { 0x98, 0xe2, 0x55, 1, 2, 3 } }); }
+        if (n == 2 && t > 21'000 && g.calls == 1) { ++g.calls; CHECK(!g_native.listed && g.disconnects == 1); }
+        if (n == 2 && t > 30'000) g.call_us = true;
+        if (n == 3 && t > 20'000) CloseScreen(), g.call_us = true;
+        if (n == 3 && t > 24'000 && g.calls == 0) { ++g.calls; switch2::NotifyPowerState(false); }
+        if (n == 3 && t > 26'000 && t < 30'000) CHECK(!g_native.listed && !g_scanner.on);
+        if (n == 3 && t > 30'000 && g.calls == 1) { ++g.calls; switch2::NotifyPowerState(true); }
+        if (n == 8) g.buttons = t > 15'000 && t < 15'100 ? 1u << 14 : 0;
+        if (t > 40'000) { g.buttons = switch2::protocol::Button_A; CloseScreen(); }
+    };
+    try { os::g_entry(nullptr); } catch (Done &) { }
+    CHECK(g_btm_aborts == 0 && g_inq.restarts == 0 && g_native.listed == native && g.attached == !native);
+    if (native) { CHECK(g.attaches == 0 && g_native.updates > 1000 && g_native.last.buttons == switch2::protocol::Button_A && g_native.last.has_motion && g_motion.count == 0); } else { CHECK(g_native.updates == 0 && g.states > 100 && g.attaches == 1); }
+    if (n == 0) CHECK(g.lights == 2 && g_native.added == 1 && g_native.removed == 0 && sim::now_ms - g.vib_last > 5000); if (n == 1 || n == 2 || n == 3 || n == 7) CHECK(g_native.added == 2 && g_native.removed == 1 && g.connects == 2); if (n == 8) CHECK(g.vib_loud > 4 && g.vib_loud < 30);
+    return g_failures;
+}
 static int Run(int n) {
     static const char *names[] = { "Pro Controller 2, ideal", "Joy-Con 2 (L)", "Joy-Con 2 (R)", "big-endian UUIDs", "every 3rd reply lost", "no replies at all", "discovery only when asked", "controller calling its own Switch 2", "never connects", "drops out, then pairs again", "console never searches", "registration refused, borrow a system slot (as seen on 21.0.0)", "registration refused, no system slots seen", "system already scanning when pairing starts, restarts its scan later", "scanner already busy with a scan we never saw start", "borrowed slots refused too", "link also reported to the system's other clients", "events trailing in after a disconnect", "system has an LE device of its own", "system scans and core events while connected", "disconnect reported without an address", "system starts scanning while we are (e.g. on leaving the pairing screen)", "connection lost without notice, paired again", "connection lost without notice after pairing is over", "known controller calls this console, no pairing screen", "known controller calls another console", "system restarts BLE while connected", "system restarts BLE while connected, screen closed first", "sleep and wake up, controller calls again", "remembering switched off", "system restarts BLE, then sleeps before it is back", "pairing screen left open for a minute", "pairing screen open, nothing to pair", "system drops the virtual controller, button brings it back", "vibration reaches the right controller", "vibration for another player", "vibration left on by a game", "rumble and motion switched off", "motion: at rest, then turning", "vibration pulse shorter than the time between packets", "C button changes the rumble mode" };
-    if (n >= (int)std::size(names)) return -1;
+    if (n >= (int)std::size(names)) return RunNative(n - (int)std::size(names));
     std::printf("%s\n", names[n]);
     if (n == 1) { g.pid = 0x2067; g.padded = false; } if (n == 2) { g.pid = 0x2066; g.padded = false; } if (n == 3) g.big_endian = true; if (n == 4) g.lose_every = 3; if (n == 5) g.silent_responses = true; if (n == 6) g.no_service_until_asked = true; if (n == 7) g.reconnect_adv = true; if (n == 8) g.never_connect = true, g.end = 60'000; if (n == 9) g.reports_until_drop = 100;
     if (n == 11) g.refuse_register = true, g.system_clients = 4; if (n == 12) g.refuse_register = true, g.end = 60'000; if (n == 13) { g.refuse_register = true, g.system_clients = 4, g.system_scans = true; } if (n == 21) g.system_scans = true; if (n == 22) g.silent_drop = true, g.reports_until_drop = 100; if (n == 23) g.silent_drop = true, g.reports_until_drop = 1800, g.end = 60'000; if (n >= 24) g.end = 70'000; if (n == 32) g.never_advertise = true; if (n == 37) mitm::g_config.general = { false, false }; if (n == 24 || n == 25) { switch2::storage::g_file = { 1, { { 0x98, 0xe2, 0x55, 1, 2, 3 } } }; (n == 24 ? g.call_us : g.reconnect_adv) = true; } if (n == 29) mitm::g_config.switch2.remember = false; if (n == 14) g_scanner.on = true; if (n == 15) g.refuse_register = g.connect_fails = true, g.system_clients = 4;

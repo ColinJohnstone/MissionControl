@@ -17,9 +17,10 @@
 #include <switch.h>
 #include <stratosphere.hpp>
 #include "../bluetooth_mitm/bluetooth/bluetooth_types.hpp"
+#include "switch2_protocol.hpp"
 
 /* Support for Switch 2 controllers (Pro Controller 2, Joy-Con 2) over Bluetooth LE. */
-/* The controllers are driven directly through btdrv's GATT client and presented to the system as hid:dbg virtual controllers. */
+/* The controllers are driven directly through btdrv's GATT client. The Pro Controller 2 is presented to the system as a regular Pro Controller, Joy-Con 2 as hid:dbg virtual controllers. */
 namespace ams::switch2 {
 
     void Launch();
@@ -39,6 +40,13 @@ namespace ams::switch2 {
     void SetVibration(u32 handle, float low, float low_hz, float high, float high_hz);
     void NotifyVibration();     /* once all values that belong together are set */
     void StopVibration();
+
+    /* For the log. */
+    void RecordVibration(u32 motor, const protocol::Vibration &value);
+
+    /* Whether the Pro Controller 2 is presented as a regular Pro Controller, see controllers/switch2_pro_controller.hpp. */
+    bool IsNativeModeEnabled();
+    void RequestDisconnect(const bluetooth::Address &address);
 
     /* Whether there are controllers whose motion games could be interested in. */
     bool IsMotionWanted();

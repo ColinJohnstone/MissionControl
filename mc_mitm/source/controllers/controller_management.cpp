@@ -16,6 +16,7 @@
 #include "controller_management.hpp"
 #include <stratosphere.hpp>
 #include "../utils.hpp"
+#include "../btm_mitm/btm_device_condition.hpp"
 
 namespace ams::controller {
 
@@ -42,6 +43,7 @@ namespace ams::controller {
 
         constinit os::SdkMutex g_controller_lock;
         std::vector<std::shared_ptr<SwitchController>> g_controllers;
+        std::vector<bluetooth::Address> g_virtual_devices;
 
     }
 
@@ -357,6 +359,44 @@ namespace ams::controller {
         }
 
         return nullptr;
+    }
+
+    Result AttachVirtualHandler(std::shared_ptr<EmulatedSwitchController> controller) {
+        R_TRY(controller->Initialize());
+
+        {
+            std::scoped_lock lk(g_controller_lock);
+            g_controllers.push_back(controller);
+            g_virtual_devices.push_back(controller->Address());
+        }
+
+        mitm::btm::condition::NotifyChange();
+        R_SUCCEED();
+    }
+
+    void RemoveVirtualHandler(bluetooth::Address address) {
+        RemoveHandler(address);
+
+        {
+            std::scoped_lock lk(g_controller_lock);
+            std::erase_if(g_virtual_devices, [&](const auto &device) { return utils::BluetoothAddressCompare(device, address); });
+        }
+
+        mitm::btm::condition::NotifyChange();
+    }
+
+    size_t GetVirtualDevices(bluetooth::Address *out, size_t max) {
+        std::scoped_lock lk(g_controller_lock);
+
+        const size_t count = std::min(max, g_virtual_devices.size());
+        std::copy_n(g_virtual_devices.begin(), count, out);
+        return count;
+    }
+
+    bool IsVirtualDevice(bluetooth::Address address) {
+        std::scoped_lock lk(g_controller_lock);
+
+        return std::any_of(g_virtual_devices.begin(), g_virtual_devices.end(), [&](const auto &device) { return utils::BluetoothAddressCompare(device, address); });
     }
 
 }

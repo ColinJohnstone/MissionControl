@@ -46,6 +46,7 @@ namespace ams::mitm {
             bool enable;
             bool enable_log;
             bool remember;
+            bool native_pro_controller;
         } switch2;
     };
 

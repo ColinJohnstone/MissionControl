@@ -39,7 +39,9 @@ namespace ams::controller {
     }
 
     SwitchVirtualControllerMemory::~SwitchVirtualControllerMemory() {
-        fs::CloseFile(m_virtual_memory_file);
+        if (m_virtual_memory_file.handle != nullptr) {
+            fs::CloseFile(m_virtual_memory_file);
+        }
     }
 
     Result SwitchVirtualControllerMemory::Initialize(const char *path) {

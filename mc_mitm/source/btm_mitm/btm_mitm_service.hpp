@@ -16,10 +16,16 @@
 #pragma once
 #include <stratosphere.hpp>
 #include "btm/btm_types.hpp"
+#include "../bluetooth_mitm/bluetooth/bluetooth_types.hpp"
 
 #define AMS_BTM_MITM_INTERFACE_INFO(C, H)                                                                                                                                                                                                                      \
+    AMS_SF_METHOD_INFO(C, H, 2,  Result, AcquireDeviceConditionEvent,  (sf::Out<bool> out, sf::OutCopyHandle out_handle),                                                                 (out, out_handle),         hos::Version_13_0_0)                         \
     AMS_SF_METHOD_INFO(C, H, 3,   Result, GetDeviceCondition,            (ams::btm::Profile profile, const sf::OutArray<ams::btm::DeviceCondition> &out, sf::Out<s32> total_out),          (profile, out, total_out), hos::Version_13_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 4,  Result, SetBurstMode,                 (ams::bluetooth::Address address, bool enable),                                                                    (address, enable),         hos::Version_13_0_0)                         \
+    AMS_SF_METHOD_INFO(C, H, 5,  Result, SetSlotMode,                  (const ams::btm::DeviceSlotModeList &list),                                                                        (list),                    hos::Version_13_0_0)                         \
     AMS_SF_METHOD_INFO(C, H, 9,   Result, GetDeviceInfo,                 (ams::btm::Profile profile, const sf::OutArray<ams::btm::DeviceInfo> &out, sf::Out<s32> total_out),               (profile, out, total_out), hos::Version_13_0_0)                     \
+    AMS_SF_METHOD_INFO(C, H, 16, Result, HidDisconnect,                (ams::bluetooth::Address address),                                                                                 (address),                 hos::Version_13_0_0)                         \
+    AMS_SF_METHOD_INFO(C, H, 17, Result, HidSetRetransmissionMode,     (ams::bluetooth::Address address, const ams::btm::ZeroRetransmissionList &list),                                   (address, list),           hos::Version_13_0_0)                         \
     AMS_SF_METHOD_INFO(C, H, 110, Result, GetShortenedDeviceInfo,        (ams::btm::Profile profile, const sf::OutArray<ams::btm::ShortenedDeviceInfo> &out, sf::Out<s32> total_out),      (profile, out, total_out), hos::Version_13_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 115, Result, GetShortenedDeviceCondition,   (ams::btm::Profile profile, const sf::OutArray<ams::btm::ShortenedDeviceCondition> &out, sf::Out<s32> total_out), (profile, out, total_out), hos::Version_14_0_0)                     \
     AMS_SF_METHOD_INFO(C, H, 3,   Result, GetDeviceConditionDeprecated1, (sf::Out<ams::btm::DeviceConditionListV100> out),                                                                 (out),                     hos::Version_1_0_0, hos::Version_5_0_2)  \
@@ -43,6 +49,11 @@ namespace ams::mitm::btm {
             }
 
         public:
+            Result AcquireDeviceConditionEvent(sf::Out<bool> out, sf::OutCopyHandle out_handle);
+            Result SetBurstMode(ams::bluetooth::Address address, bool enable);
+            Result SetSlotMode(const ams::btm::DeviceSlotModeList &list);
+            Result HidDisconnect(ams::bluetooth::Address address);
+            Result HidSetRetransmissionMode(ams::bluetooth::Address address, const ams::btm::ZeroRetransmissionList &list);
             Result GetDeviceCondition(ams::btm::Profile profile, const sf::OutArray<ams::btm::DeviceCondition> &out, sf::Out<s32> total_out);
             Result GetDeviceInfo(ams::btm::Profile profile, const sf::OutArray<ams::btm::DeviceInfo> &out, sf::Out<s32> total_out);
             Result GetShortenedDeviceInfo(ams::btm::Profile profile, const sf::OutArray<ams::btm::ShortenedDeviceInfo> &out, sf::Out<s32> total_out);

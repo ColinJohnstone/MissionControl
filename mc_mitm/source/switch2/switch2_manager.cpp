@@ -20,6 +20,8 @@
 #include "switch2_motion.hpp"
 #include "switch2_vibration.hpp"
 #include "../hid_mitm/hid_shared_memory.hpp"
+#include "../btm_mitm/btm_device_condition.hpp"
+#include "../controllers/controller_management.hpp"
 #include "../mcmitm_config.hpp"
 #include "../mcmitm_initialization.hpp"
 #include "../utils.hpp"
@@ -252,7 +254,9 @@ namespace ams::switch2 {
         constinit s64 g_trace_started = 0;
         constinit int g_traces = 0;
         constexpr int MaxTraces = 4;
-        constinit u32 g_vibration_packets = 0, g_vibration_samples = 0;
+        constinit std::atomic<u32> g_vibration_packets = 0, g_vibration_samples = 0;
+
+        constinit std::atomic<bool> g_disconnect_requests[MaxControllers] = {};
         constinit std::atomic<u32> g_vibration_calls = 0;
 
         bool IsRumbleEnabled() { return mitm::GetGlobalConfig()->general.enable_rumble; }
@@ -465,6 +469,8 @@ namespace ams::switch2 {
                 StickCalibration m_left_calibration = DefaultStickCalibration, m_right_calibration = DefaultStickCalibration;
                 u32 m_body_color = 0xff232323, m_button_color = 0xffa0a0a0, m_grip_color = 0xff323232;
 
+                /* What the system sees: either a regular controller, or a virtual one made with hid:dbg. */
+                std::shared_ptr<controller::Switch2ProController> m_native;
                 bool m_attached = false;
                 /* The system drops virtual controllers when it rearranges players. They come back at the press of a button, like any other controller. */
                 bool m_dropped = false, m_released = false;
@@ -550,6 +556,11 @@ namespace ams::switch2 {
                 }
 
                 void Reset() {
+                    if (m_native != nullptr) {
+                        controller::RemoveVirtualHandler(m_address);
+                        m_native = nullptr;
+                        log::Write("[%zu] removed from the system's list of controllers", m_index);
+                    }
                     if (m_attached) {
                         const Result rc = hiddbgDetachHdlsVirtualDevice(m_handle);
                         log::Write("[%zu] detach virtual controller: 0x%x", m_index, rc.GetValue());
@@ -738,13 +749,25 @@ namespace ams::switch2 {
                             this->AttachDevice();
                         }
                     }
-                    if (m_attached) {
+                    if (m_native != nullptr) {
+                        m_native->Update(report);
+                    } else if (m_attached) {
                         this->UpdateState(report);
                     }
                 }
 
                 HiddbgHdlsHandle GetHandle() const { return m_handle; }
                 bool IsAttached() const { return m_attached; }
+
+                /* Things a regular controller is told by the system. */
+                void UpdateNative() {
+                    if (m_native != nullptr) {
+                        this->SetLights(m_native->GetLights());
+                    }
+                    if (g_disconnect_requests[m_index].exchange(false) && m_native != nullptr) {
+                        this->Abort("the system asked for it");
+                    }
+                }
 
                 void SetLights(u8 lights) {
                     lights &= 0xf;
@@ -761,15 +784,14 @@ namespace ams::switch2 {
 
                 /* A few taps, shaped like one of the Switch 2's own but stronger. */
                 static constexpr int TapSteps = 60, TapStepMs = 5;
-                void UpdateTest(s64 now) {
+                void UpdateTest(vibration::Queue *motors, s64 now) {
                     constexpr Vibration Tap[] = {
                         { 1540, 510, 415, 478 }, { 5130, 6150, 406, 499 }, { 13070, 8710, 409, 469 }, { 16400, 6660, 391, 463 }, { 11020, 2820, 379, 451 }, { 8710, 510, 373, 451 }, { 3070, 510, 355, 478 }, {},
                     };
                     while (m_test_step < m_test_steps && now >= m_test_next) {
                         if (const size_t step = m_test_step % TapSteps; step < util::size(Tap)) {
-                            for (auto &queue : g_vibration[m_player]) {
-                                queue.Push(Tap[step], now);
-                            }
+                            motors[0].Push(Tap[step], now);
+                            motors[1].Push(Tap[step], now);
                         }
                         m_test_next += TapStepMs;
                         ++m_test_step;
@@ -777,15 +799,15 @@ namespace ams::switch2 {
                 }
 
                 void UpdateVibration(s64 now) {
-                    if (m_step != Step::Running || !IsRumbleEnabled() || !m_attached || m_player < 0 || m_player >= static_cast<int>(MaxPlayers)) {
+                    if (m_step != Step::Running || !IsRumbleEnabled() || (m_native == nullptr && (!m_attached || m_player < 0 || m_player >= static_cast<int>(MaxPlayers)))) {
                         return;
                     }
 
                     vibration::Packet packet;
                     {
-                        std::scoped_lock lk(g_vibration_lock);
-                        this->UpdateTest(now);
-                        auto &motors = g_vibration[m_player];
+                        std::scoped_lock lk(m_native != nullptr ? m_native->GetVibrationLock() : g_vibration_lock);
+                        vibration::Queue *motors = m_native != nullptr ? m_native->GetMotors() : g_vibration[m_player];
+                        this->UpdateTest(motors, now);
                         const auto &mode = CountLinks() > 2 ? VibrationModeMany : VibrationModes[g_vibration_mode];
                         const bool send = m_vibration.GetNext(std::addressof(packet), m_pid != ProductIdJoyCon2Right ? std::addressof(motors[0]) : nullptr, m_pid != ProductIdJoyCon2Left ? std::addressof(motors[1]) : nullptr, mode, now);
                         if (m_vibration.IsActive() || m_test_step < m_test_steps || motors[0].GetCount() > 0 || motors[1].GetCount() > 0) {
@@ -1038,7 +1060,29 @@ namespace ams::switch2 {
                     }
                 }
 
+                bool AttachNative() {
+                    if (!IsNativeModeEnabled() || m_pid != ProductIdProController2) {
+                        return false;
+                    }
+                    if (!mitm::btm::condition::IsAvailable()) {
+                        log::Write("[%zu] the system didn't ask for its controllers yet, using a virtual one", m_index);
+                        return false;
+                    }
+                    auto native = std::make_shared<controller::Switch2ProController>(m_address, m_left_calibration, m_right_calibration);
+                    const Result rc = controller::AttachVirtualHandler(native);
+                    log::Write("[%zu] added to the system's list of controllers: 0x%x", m_index, rc.GetValue());
+                    if (R_FAILED(rc)) {
+                        return false;
+                    }
+                    m_native = std::move(native);
+                    return true;
+                }
+
                 void Attach() {
+                    if (this->AttachNative()) {
+                        g_extend_scan = true;
+                        return;
+                    }
                     Result rc = EnsureHdls();
                     if (R_FAILED(rc)) {
                         log::Write("[%zu] hid:dbg setup failed: 0x%x", m_index, rc.GetValue());
@@ -1429,8 +1473,8 @@ namespace ams::switch2 {
                         for (const auto &player : g_vibration) {
                             merged += player[0].GetMerged() + player[1].GetMerged();
                         }
-                        packets = std::exchange(g_vibration_packets, 0);
-                        samples = std::exchange(g_vibration_samples, 0);
+                        packets = g_vibration_packets.exchange(0);
+                        samples = g_vibration_samples.exchange(0);
                         if (g_trace_count == util::size(g_trace) && g_traces < MaxTraces) {
                             count = std::exchange(g_trace_count, 0);
                             ++g_traces;
@@ -1761,7 +1805,7 @@ namespace ams::switch2 {
             mitm::WaitInitialized();
             bluetooth::ble::WaitInitialized();
 
-            log::Write("---- Switch 2 controller support started (test build 13), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
+            log::Write("---- Switch 2 controller support started (test build 14), system version %u.%u.%u ----", hos::GetVersion() >> 24, (hos::GetVersion() >> 16) & 0xff, (hos::GetVersion() >> 8) & 0xff);
 
             for (size_t i = 0; i < MaxControllers; ++i) {
                 g_controllers[i].SetIndex(i);
@@ -1774,6 +1818,7 @@ namespace ams::switch2 {
                 g_wake_event.TimedWait(TimeSpan::FromMilliSeconds(g_vibrating.exchange(false) ? 4 : TickIntervalMs));
                 for (auto &controller : g_controllers) {
                     controller.PollInput();
+                    controller.UpdateNative();
                     controller.UpdateVibration(NowMs());
                 }
                 while (g_queue.Pop(&s_event)) {
@@ -2094,22 +2139,42 @@ namespace ams::switch2 {
         if (!g_launched || player >= MaxPlayers || motor > 1) {
             return;
         }
+        const Vibration value = MakeVibration(low, low_hz, high, high_hz);
         {
             std::scoped_lock lk(g_vibration_lock);
-            const s64 now = NowMs();
-            const Vibration value = MakeVibration(low, low_hz, high, high_hz);
-            g_vibration[player][motor].Push(value, now);
-            g_vibration_strongest_low  = std::max<u32>(g_vibration_strongest_low, value.low);
-            g_vibration_strongest_high = std::max<u32>(g_vibration_strongest_high, value.high);
+            g_vibration[player][motor].Push(value, NowMs());
+        }
+        RecordVibration(motor, value);
+    }
 
-            if (g_trace_count == 0 && g_traces < MaxTraces && value.low > 0xffff / 20) {
-                g_trace_started = now;
-            }
-            if (g_trace_count > 0 ? g_trace_count < util::size(g_trace) : g_trace_started == now) {
-                g_trace[g_trace_count++] = { static_cast<u16>(std::min<s64>(now - g_trace_started, 0xffff)), static_cast<u8>(motor), value };
-            }
+    void RecordVibration(u32 motor, const Vibration &value) {
+        std::scoped_lock lk(g_vibration_lock);
+        const s64 now = NowMs();
+        g_vibration_strongest_low  = std::max<u32>(g_vibration_strongest_low, value.low);
+        g_vibration_strongest_high = std::max<u32>(g_vibration_strongest_high, value.high);
+
+        if (g_trace_count == 0 && g_traces < MaxTraces && value.low > 0xffff / 20) {
+            g_trace_started = now;
+        }
+        if (g_trace_count > 0 ? g_trace_count < util::size(g_trace) : g_trace_started == now) {
+            g_trace[g_trace_count++] = { static_cast<u16>(std::min<s64>(now - g_trace_started, 0xffff)), static_cast<u8>(motor), value };
         }
         ++g_vibration_calls;
+    }
+
+    bool IsNativeModeEnabled() {
+        const auto *config = mitm::GetGlobalConfig();
+        return config->switch2.enable && config->switch2.native_pro_controller && hos::GetVersion() >= hos::Version_13_0_0;
+    }
+
+    void RequestDisconnect(const bluetooth::Address &address) {
+        for (size_t i = 0; i < MaxControllers; ++i) {
+            if (g_addresses[i] == PackAddress(address)) {
+                log::Write("[%zu] the system wants to disconnect it", i);
+                g_disconnect_requests[i] = true;
+                g_wake_event.Signal();
+            }
+        }
     }
 
     void NotifyVibration() {

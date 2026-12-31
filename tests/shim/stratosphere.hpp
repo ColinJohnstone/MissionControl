@@ -39,6 +39,6 @@ namespace ams {
         inline Result CreateThread(ThreadType *, void (*f)(void *), void *, void *, size_t, int) { g_entry = f; return 0; }
         inline void SetThreadNamePointer(ThreadType *, const char *) { } inline void StartThread(ThreadType *) { }
     }
-    namespace hos { enum Version : u32 { Version_9_0_0 = 9u << 24, Version_12_0_0 = 12u << 24 }; inline u32 GetVersion() { return (20u << 24) | (1u << 16); } }
+    namespace hos { constexpr u32 Version_13_0_0 = 13u << 24; enum Version : u32 { Version_9_0_0 = 9u << 24, Version_12_0_0 = 12u << 24 }; inline u32 GetVersion() { return (20u << 24) | (1u << 16); } }
     namespace util { template<class T, size_t N> constexpr size_t size(T (&)[N]) { return N; } }
 }

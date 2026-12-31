@@ -34,7 +34,7 @@ namespace ams::controller {
             Result EnsureMemoryRegion(int offset, const void *data, size_t size);
             Result EnsureInitialized();
 
-            fs::FileHandle m_virtual_memory_file;
+            fs::FileHandle m_virtual_memory_file = {};
     };
 
 }

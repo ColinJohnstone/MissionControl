@@ -53,6 +53,14 @@ namespace ams::btm {
         BtmShortenedDeviceInfo device_info;
     };
 
+    struct DeviceSlotModeList : public sf::LargeData {
+        BtmDeviceSlotModeList slot_mode_list;
+    };
+
+    struct ZeroRetransmissionList : public sf::LargeData {
+        BtmZeroRetransmissionList retransmission_list;
+    };
+
     struct DeviceInfoList : public sf::LargeData {
         BtmDeviceInfoList info_list;
     };

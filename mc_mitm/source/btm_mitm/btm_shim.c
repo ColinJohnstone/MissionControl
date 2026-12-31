@@ -16,6 +16,25 @@
 #include "btm_shim.h"
 #include <stratosphere/sf/sf_mitm_dispatch.h>
 
+Result btmAcquireDeviceConditionEventFwd(Service* s, bool *out, Handle *out_handle) {
+    u8 tmp = 0;
+    Result rc = serviceMitmDispatchOut(s, 2, tmp,
+        .out_handle_attrs = { SfOutHandleAttr_HipcCopy },
+        .out_handles = out_handle,
+    );
+    if (R_SUCCEEDED(rc)) {
+        *out = tmp & 1;
+    }
+    return rc;
+}
+
+Result btmSetSlotModeFwd(Service* s, const BtmDeviceSlotModeList *list) {
+    return serviceMitmDispatch(s, 5,
+        .buffer_attrs = { SfBufferAttr_FixedSize | SfBufferAttr_HipcPointer | SfBufferAttr_In },
+        .buffers = { {list, sizeof(BtmDeviceSlotModeList)} }
+    );
+}
+
 Result btmGetDeviceConditionFwd(Service* s, BtmProfile profile, BtmDeviceCondition *device_condition, size_t count, s32 *total_out) {
     return serviceMitmDispatchInOut(s, 3, profile, *total_out,
         .buffer_attrs = { SfBufferAttr_HipcPointer | SfBufferAttr_Out },

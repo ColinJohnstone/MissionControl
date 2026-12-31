@@ -44,6 +44,7 @@
 #include "atari_controller.hpp"
 #include "bionik_controller.hpp"
 #include "amazon_controller.hpp"
+#include "switch2_pro_controller.hpp"
 
 namespace ams::controller {
 
@@ -95,5 +96,12 @@ namespace ams::controller {
     void AttachHandler(bluetooth::Address address);
     void RemoveHandler(bluetooth::Address address);
     std::shared_ptr<SwitchController> LocateHandler(bluetooth::Address address);
+
+    /* Controllers that are connected in some other way than through the HID profile, so that the system has to be told about them by us. */
+    /* Fails without side effects if the controller can't be initialized. */
+    Result AttachVirtualHandler(std::shared_ptr<EmulatedSwitchController> controller);
+    void RemoveVirtualHandler(bluetooth::Address address);
+    size_t GetVirtualDevices(bluetooth::Address *out, size_t max);
+    bool IsVirtualDevice(bluetooth::Address address);
 
 }

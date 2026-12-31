@@ -15,7 +15,10 @@
  */
 #include "btm_mitm_service.hpp"
 #include "btm_shim.h"
+#include "btm_device_condition.hpp"
 #include "../controllers/controller_management.hpp"
+#include "../switch2/switch2_log.hpp"
+#include "../switch2/switch2_manager.hpp"
 
 namespace ams::mitm::btm {
 
@@ -30,6 +33,78 @@ namespace ams::mitm::btm {
             }
         }
 
+        /* Adds the controllers btm doesn't know about. */
+        template<typename Condition>
+        s32 AppendVirtualDevices(BtmProfile profile, Condition *devices, size_t max, s32 total) {
+            if ((profile != BtmProfile_Hid) && (profile != BtmProfile_None)) {
+                return total;
+            }
+
+            bluetooth::Address addresses[8];
+            const size_t count = controller::GetVirtualDevices(addresses, util::size(addresses));
+            for (size_t i = 0; i < count && static_cast<size_t>(total) < max; ++i, ++total) {
+                auto device = &devices[total];
+                std::memset(device, 0, sizeof(*device));
+                device->address = addresses[i];
+                device->profile = BtmProfile_Hid;
+                device->profile_condition.hid.vid = controller::SwitchDevices::ProController.vendor_id;
+                device->profile_condition.hid.pid = controller::SwitchDevices::ProController.product_id;
+                std::strncpy(device->name, controller::LicensedProControllerName, sizeof(device->name) - 1);
+            }
+
+            static constinit u32 s_logged = 0;
+            if (count > 0 && s_logged < 20) {
+                ++s_logged;
+                switch2::log::Write("the system asked for its controllers and got %d, %zu of them ours", total, count);
+            }
+            return total;
+        }
+
+    }
+
+    Result BtmMitmService::AcquireDeviceConditionEvent(sf::Out<bool> out, sf::OutCopyHandle out_handle) {
+        R_UNLESS(switch2::IsNativeModeEnabled(), sm::mitm::ResultShouldForwardToSession());
+
+        os::NativeHandle handle = os::InvalidNativeHandle;
+        R_TRY(btmAcquireDeviceConditionEventFwd(m_forward_service.get(), out.GetPointer(), &handle));
+
+        out_handle.SetValue(condition::Open(handle), false);
+        R_SUCCEED();
+    }
+
+    /* btm couldn't do anything with requests for our own devices. */
+
+    Result BtmMitmService::SetBurstMode(ams::bluetooth::Address address, bool enable) {
+        AMS_UNUSED(enable);
+        R_UNLESS(controller::IsVirtualDevice(address), sm::mitm::ResultShouldForwardToSession());
+        R_SUCCEED();
+    }
+
+    Result BtmMitmService::SetSlotMode(const ams::btm::DeviceSlotModeList &list) {
+        BtmDeviceSlotModeList others = {};
+        const u32 count = std::min<u32>(list.slot_mode_list.device_count, util::size(others.devices));
+        for (u32 i = 0; i < count; ++i) {
+            const auto &device = list.slot_mode_list.devices[i];
+            if (!controller::IsVirtualDevice(device.addr)) {
+                others.devices[others.device_count++] = device;
+            }
+        }
+
+        R_UNLESS(others.device_count != count, sm::mitm::ResultShouldForwardToSession());
+        R_SUCCEED_IF(others.device_count == 0);
+        R_RETURN(btmSetSlotModeFwd(m_forward_service.get(), &others));
+    }
+
+    Result BtmMitmService::HidDisconnect(ams::bluetooth::Address address) {
+        R_UNLESS(controller::IsVirtualDevice(address), sm::mitm::ResultShouldForwardToSession());
+        switch2::RequestDisconnect(address);
+        R_SUCCEED();
+    }
+
+    Result BtmMitmService::HidSetRetransmissionMode(ams::bluetooth::Address address, const ams::btm::ZeroRetransmissionList &list) {
+        AMS_UNUSED(list);
+        R_UNLESS(controller::IsVirtualDevice(address), sm::mitm::ResultShouldForwardToSession());
+        R_SUCCEED();
     }
 
     Result BtmMitmService::GetDeviceCondition(ams::btm::Profile profile, const sf::OutArray<ams::btm::DeviceCondition> &out, sf::Out<s32> total_out) {
@@ -42,6 +117,8 @@ namespace ams::mitm::btm {
                 std::strncpy(device->name, controller::LicensedProControllerName, sizeof(device->name) - 1);
             }
         }
+
+        total_out.SetValue(AppendVirtualDevices(profile, device_condition, out.GetSize(), total_out.GetValue()));
 
         R_SUCCEED();
     }
@@ -84,6 +161,8 @@ namespace ams::mitm::btm {
                 std::strncpy(device->name, controller::LicensedProControllerName, sizeof(device->name) - 1);
             }
         }
+
+        total_out.SetValue(AppendVirtualDevices(profile, device_condition, out.GetSize(), total_out.GetValue()));
 
         R_SUCCEED();
     }
